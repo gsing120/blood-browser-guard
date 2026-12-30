@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blood-browser-benchmark"
+version = "0.1.0"
+description = "Repeatable same-URL benchmark harness for Blood Browser and blood-browser-guard (raw arrays, p50/p95, md_bytes trade-offs, and multi-output sprawl)."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+blood-browser-benchmark = "blood_browser_benchmark.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["blood_browser_benchmark*"]

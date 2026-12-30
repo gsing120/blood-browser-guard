@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blood Session Replay — Player &amp; Heatmaps</title>
+  <link rel="stylesheet" href="/player.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <strong>blood-session-replay</strong>
+      <span class="tag">Self-Hosted &middot; Local Disk</span>
+    </div>
+    <div id="stats-pill" class="stats-pill">Loading storage stats...</div>
+    <div class="nav-links">
+      <a href="/demo" class="link-btn">Open Synthetic Demo Page</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="panel-hdr">
+        <h2>Sessions</h2>
+        <button id="btn-refresh" class="btn-sm" type="button">Refresh</button>
+      </div>
+      <div class="filters">
+        <input id="f-search" type="search" placeholder="Search session ID or path...">
+        <div class="filter-row">
+          <label><input id="f-rage" type="checkbox"> Rage clicks</label>
+          <label><input id="f-dead" type="checkbox"> Dead clicks</label>
+        </div>
+      </div>
+      <div id="session-list" class="session-list"></div>
+    </aside>
+
+    <main class="stage">
+      <div class="tabs">
+        <button class="tab active" data-tab="replay" type="button">Session Replay</button>
+        <button class="tab" data-tab="clickmap" type="button">Click Heatmap</button>
+        <button class="tab" data-tab="scrollmap" type="button">Scroll Heatmap</button>
+        <button class="tab" data-tab="frustration" type="button">Frustration &amp; Funnels</button>
+      </div>
+
+      <!-- Replay Tab -->
+      <section id="tab-replay" class="tab-panel active">
+        <div class="stage-viewport">
+          <div id="frame-wrap" class="frame-wrap">
+            <!-- Strictly sandboxed: NO allow-scripts, NO allow-forms, NO allow-top-navigation -->
+            <iframe id="replay-frame" sandbox="allow-same-origin" title="Sandboxed Session Replay"></iframe>
+            <div id="virtual-cursor" class="vcursor" style="display:none"></div>
+            <div id="masked-badge" class="masked-badge" style="display:none">MASKED INPUT</div>
+          </div>
+        </div>
+        <div class="controls">
+          <button id="btn-play" class="btn" type="button">Play</button>
+          <input id="scrubber" type="range" min="0" max="1000" value="0">
+          <span id="time-label" class="mono">0.0s / 0.0s</span>
+          <select id="speed-sel">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="2">2x</option>
+            <option value="4">4x</option>
+          </select>
+          <label class="chk"><input id="chk-skip" type="checkbox" checked> Skip idle</label>
+          <button id="btn-next-frust" class="btn-sm danger" type="button">Next Frustration</button>
+          <button id="btn-delete-session" class="btn-sm secondary" type="button">GDPR Delete</button>
+        </div>
+        <div id="timeline-ticks" class="timeline-ticks"></div>
+      </section>
+
+      <!-- Click Heatmap Tab -->
+      <section id="tab-clickmap" class="tab-panel">
+        <div class="toolbar">
+          <label>Path: <input id="hm-path" type="text" value="/demo"></label>
+          <button class="btn-sm filter-hm active" data-mode="all" type="button">All Clicks</button>
+          <button class="btn-sm filter-hm" data-mode="rage" type="button">Rage Only</button>
+          <button class="btn-sm filter-hm" data-mode="dead" type="button">Dead Only</button>
+          <button id="btn-load-clickmap" class="btn-sm" type="button">Load</button>
+          <span id="hm-summary" class="mono"></span>
+        </div>
+        <div class="hm-grid">
+          <canvas id="click-canvas" width="640" height="480"></canvas>
+          <div id="hotspot-table" class="hotspot-table"></div>
+        </div>
+      </section>
+
+      <!-- Scroll Heatmap Tab -->
+      <section id="tab-scrollmap" class="tab-panel">
+        <div class="toolbar">
+          <label>Path: <input id="sm-path" type="text" value="/demo"></label>
+          <button id="btn-load-scrollmap" class="btn-sm" type="button">Load</button>
+          <span id="sm-summary" class="mono"></span>
+        </div>
+        <canvas id="scroll-canvas" width="760" height="420"></canvas>
+      </section>
+
+      <!-- Frustration & Funnels Tab -->
+      <section id="tab-frustration" class="tab-panel">
+        <div class="split-2">
+          <div>
+            <h3>Detected Rage &amp; Dead Clicks</h3>
+            <div id="frust-list" class="frust-list"></div>
+          </div>
+          <div>
+            <h3>Multi-Step Funnel Evaluator</h3>
+            <textarea id="funnel-steps" rows="4">/demo
+custom:view_pricing
+custom:click_cta</textarea>
+            <button id="btn-run-funnel" class="btn-sm" type="button">Run Funnel</button>
+            <div id="funnel-result" class="funnel-result"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="inspector">
+      <div class="panel-hdr">
+        <h2>Event &amp; Privacy Audit</h2>
+      </div>
+      <div id="privacy-audit" class="privacy-audit">Select a session to inspect scrubbed events.</div>
+      <div id="event-log" class="event-log"></div>
+    </aside>
+  </div>
+
+  <script src="/player.js"></script>
+</body>
+</html>

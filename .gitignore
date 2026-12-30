@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+dist/
+build/
+*.egg-info/
+.venv/
+*.profile
+profiles/
+cookies*.json
+*.jar.json
+.env

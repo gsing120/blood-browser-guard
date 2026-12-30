@@ -1,0 +1,207 @@
+/// CLI entrypoint for `blood-mcp-guard` — dual-protocol MCP server written in Blood.
+namespace blood_mcp_guard
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let msg = """
+blood-mcp-guard ${VERSION} — MCP, rewritten in Blood (stdio server & guard framework)
+
+Usage:
+  blood-mcp-guard [OPTIONS]
+
+Options:
+  --preset bench|browser-guard|all   Tool preset (default: all)
+  --allow-effects pure|clock|fs|process  Runtime capability ceiling (default: process)
+  --record FILE                      Record session tool calls to JSONL tape
+  --replay FILE                      Replay session deterministically from JSONL tape (zero I/O)
+  --cache-dir DIR                    Optional disk persistence directory for content cache
+  --cache-ttl-ms N                   Cache TTL in milliseconds (default: 300000)
+  --max-in-flight N                  Backpressure in-flight request cap (default: 64)
+  --max-message-bytes N              Max JSON-RPC frame size in bytes (default: 16777216)
+  --upstream-mcp CMD                 Upstream stdio MCP command (space-separated) for browser_mcp_call
+  --signing-key-env VAR              Env var containing optional HMAC-SHA256 receipt signing key
+  --no-receipts                      Disable provenance receipts (for raw wire-overhead ablation)
+  --self-check                       Validate catalog, schemas, and guard rules, then exit 0
+  --version                          Print version and exit 0
+  --help, -h                         Show this help message
+"""
+    let _ = try { std.sys.Stdio.write_out(msg)? } catch { _ => () }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let args = std.os.args()
+    let cfg = ServerConfig {}
+    let self_check = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--help" | "-h" => {
+                print_usage()
+                return 0
+            }
+            "--version" => {
+                let _ = try { std.sys.Stdio.write_out("blood-mcp-guard ${VERSION}\n")? } catch { _ => () }
+                return 0
+            }
+            "--self-check" => {
+                self_check = true
+                i += 1
+            }
+            "--no-receipts" => {
+                cfg.emit_receipts = false
+                i += 1
+            }
+            "--preset" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --preset requires a value")
+                    return 2
+                }
+                let .Some(p) = parse_preset(args[i + 1]) else {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: invalid --preset '${args[i + 1]}'")
+                    return 2
+                }
+                cfg.preset = p
+                i += 2
+            }
+            "--allow-effects" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --allow-effects requires a value")
+                    return 2
+                }
+                let .Some(eff) = blood_mcp_core.parse_effect_level(args[i + 1]) else {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: invalid --allow-effects '${args[i + 1]}'")
+                    return 2
+                }
+                cfg.allow_effects = eff
+                i += 2
+            }
+            "--record" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --record requires a path")
+                    return 2
+                }
+                cfg.record_path = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--replay" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --replay requires a path")
+                    return 2
+                }
+                cfg.replay_path = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--cache-dir" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --cache-dir requires a path")
+                    return 2
+                }
+                cfg.cache_dir = .Some(args[i + 1].clone())
+                i += 2
+            }
+            "--cache-ttl-ms" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --cache-ttl-ms requires a number")
+                    return 2
+                }
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+                let .Some(v) = parsed else {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: invalid --cache-ttl-ms '${args[i + 1]}'")
+                    return 2
+                }
+                cfg.cache_ttl_ms = v
+                i += 2
+            }
+            "--max-in-flight" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --max-in-flight requires a number")
+                    return 2
+                }
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+                let .Some(v) = parsed else {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: invalid --max-in-flight '${args[i + 1]}'")
+                    return 2
+                }
+                cfg.max_in_flight = v
+                i += 2
+            }
+            "--max-message-bytes" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --max-message-bytes requires a number")
+                    return 2
+                }
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+                let .Some(v) = parsed else {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: invalid --max-message-bytes '${args[i + 1]}'")
+                    return 2
+                }
+                cfg.max_message_bytes = v
+                i += 2
+            }
+            "--upstream-mcp" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --upstream-mcp requires a command")
+                    return 2
+                }
+                let parts = args[i + 1].trim().split(" ")
+                let clean: Vec<str> = []
+                for j in 0..parts.len() {
+                    if !parts[j].is_empty() {
+                        clean.push(parts[j].clone())
+                    }
+                }
+                cfg.upstream_mcp_cmd = move clean
+                i += 2
+            }
+            "--signing-key-env" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-mcp-guard: --signing-key-env requires an env var name")
+                    return 2
+                }
+                if std.sys.Env.var(args[i + 1]) is .Some(val) {
+                    if !val.is_empty() {
+                        cfg.signing_key = .Some(std.Redacted.new(move val))
+                    }
+                }
+                i += 2
+            }
+            _ => {
+                std.sys.Stdio.eprintln("blood-mcp-guard: unknown option '${a}' (see --help)")
+                return 2
+            }
+        }
+    }
+
+    if self_check {
+        let ds = build_descriptors(cfg.preset)
+        let ok = try {
+            let _ = build_catalog(ds)?
+            let _ = build_session_config(cfg)?
+            true
+        } catch { _ => false }
+        if !ok {
+            std.sys.Stdio.eprintln("blood-mcp-guard: self-check failed")
+            return 1
+        }
+        let g = blood_mcp_core.evaluate_url("file:///etc/hosts")
+        if g.allowed {
+            std.sys.Stdio.eprintln("blood-mcp-guard: self-check guard invariant failed")
+            return 1
+        }
+        let _ = try { std.sys.Stdio.write_out("ok: blood-mcp-guard ${VERSION} (${ds.len()} tools)\n")? } catch { _ => () }
+        return 0
+    }
+
+    let server_res: Result<GuardServer, str> = try {
+        .Ok(GuardServer.new(move cfg)?)
+    } catch {
+        _ => .Err("failed to initialize GuardServer (check --replay file or cache dir)")
+    }
+    match move server_res {
+        .Ok(server) => run_stdio_server(move server)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-mcp-guard: ${e}")
+            2
+        }
+    }
+}

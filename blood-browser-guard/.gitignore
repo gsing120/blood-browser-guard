@@ -1,0 +1,26 @@
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Persistent login profiles, cookie jars, storageState exports, and key material
+# Profile files are secrets — NEVER commit to git.
+*.bbprofile.enc
+*.bbprofile.json
+*.bbprofile
+*storageState*.json
+*storage-state*.json
+*cookie-jar*.json
+*cookie_jar*.json
+*cookies*.txt
+*cookies*.json
+blood-storage.json
+.blood-profiles/
+profiles/
+*.key
+*.pem
+.env
+.env.*

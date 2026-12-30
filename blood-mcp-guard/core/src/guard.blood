@@ -1,0 +1,652 @@
+/// Pure default-deny safety gate (`caps: []`) with rule-ID and scoring parity with blood-browser-guard.
+namespace blood_mcp_core
+
+priv fn penalty_for_severity(sev: str) -> u64 {
+    match sev {
+        "critical" => 45
+        "high" => 30
+        "medium" => 15
+        "low" => 5
+        _ => 10
+    }
+}
+
+pub fn score_findings(findings: [GuardFinding]) -> u64 {
+    let score: u64 = 100
+    for i in 0..findings.len() {
+        let p = penalty_for_severity(findings[i].severity)
+        if p >= score {
+            return 0
+        }
+        score -= p
+    }
+    score
+}
+
+priv fn has_blocking_finding(findings: [GuardFinding]) -> bool {
+    for i in 0..findings.len() {
+        let sev = findings[i].severity
+        if sev == "critical" || sev == "high" {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if a string contains hidden Unicode / bidirectional override characters (BG-UNI-001).
+pub fn find_hidden_unicode(s: str, target: str, mut findings: Vec<GuardFinding>) {
+    let chars = s.chars()
+    let pos: u64 = 0
+    for c in chars {
+        let u: u32 = c
+        let is_hidden = (u >= 0x200Bu32 && u <= 0x200Fu32)
+            || (u >= 0x202Au32 && u <= 0x202Eu32)
+            || (u >= 0x2066u32 && u <= 0x2069u32)
+            || u == 0xFEFFu32
+        if is_hidden {
+            findings.push(GuardFinding {
+                rule: "BG-UNI-001"
+                severity: "high"
+                target: target.clone()
+                line: 1
+                message: "Hidden Unicode or bidirectional override character detected."
+                evidence: "codepoint=U+${u} at index ${pos}"
+            })
+            return
+        }
+        pos += 1
+    }
+}
+
+priv fn is_private_ipv4_octets(o: [u8; 4]) -> bool {
+    let a = o[0]
+    let b = o[1]
+    // 0.0.0.0/8 (unspecified / this network)
+    if a == 0u8 { return true }
+    // 10.0.0.0/8 (RFC1918)
+    if a == 10u8 { return true }
+    // 100.64.0.0/10 (RFC6598 CGNAT)
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return true }
+    // 127.0.0.0/8 (loopback)
+    if a == 127u8 { return true }
+    // 169.254.0.0/16 (link-local / cloud metadata)
+    if a == 169u8 && b == 254u8 { return true }
+    // 172.16.0.0/12 (RFC1918)
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return true }
+    // 192.168.0.0/16 (RFC1918)
+    if a == 192u8 && b == 168u8 { return true }
+    // 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4+
+    if a == 192u8 && b == 0u8 && (o[2] == 0u8 || o[2] == 2u8) { return true }
+    if a == 198u8 && (b == 18u8 || b == 19u8) { return true }
+    if a == 198u8 && b == 51u8 && o[2] == 100u8 { return true }
+    if a == 203u8 && b == 0u8 && o[2] == 113u8 { return true }
+    if a >= 224u8 { return true }
+    false
+}
+
+priv fn is_private_ipv6_octets(o: [u8; 16]) -> bool {
+    // :: (unspecified) or ::1 (loopback)
+    let all_zero_prefix = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+        && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0u8 && o[11] == 0u8
+        && o[12] == 0u8 && o[13] == 0u8 && o[14] == 0u8
+    if all_zero_prefix && (o[15] == 0u8 || o[15] == 1u8) {
+        return true
+    }
+    // IPv4-mapped IPv6 ::ffff:a.b.c.d
+    let is_v4_mapped = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8
+        && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8
+        && o[8] == 0u8 && o[9] == 0u8 && o[10] == 0xFFu8 && o[11] == 0xFFu8
+    if is_v4_mapped {
+        let v4: [u8; 4] = [o[12], o[13], o[14], o[15]]
+        return is_private_ipv4_octets(v4)
+    }
+    // Unique local fc00::/7
+    if (o[0] & 0xFEu8) == 0xFCu8 { return true }
+    // Link-local fe80::/10
+    if o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0x80u8 { return true }
+    // Multicast ff00::/8
+    if o[0] == 0xFFu8 { return true }
+    false
+}
+
+priv fn strip_brackets(host: str) -> str {
+    if host.len() >= 2 && host.starts_with("[") && host.ends_with("]") {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+}
+
+priv fn parse_c_ipv4_part(part: str) -> Option<u64> {
+    if part.is_empty() { return .None }
+    let lower = std.text.ascii_lower_str(part)
+    // Hexadecimal: 0x...
+    if lower.starts_with("0x") {
+        if lower.len() <= 2 || lower.len() > 10 { return .None }
+        let val: u64 = 0
+        for i in 2..lower.len() {
+            let .Some(nib) = std.enc.hex_nibble(lower.byte(i)) else { return .None }
+            val = val * 16 + nib.to_u64()
+        }
+        return if val <= 0xFFFF_FFFF { .Some(val) } else { .None }
+    }
+    // Octal: leading 0 with additional digits (e.g. 0177)
+    if lower.len() > 1 && lower.byte(0) == '0' {
+        if lower.len() > 12 { return .None }
+        let val: u64 = 0
+        for i in 1..lower.len() {
+            let ch = lower.byte(i)
+            if ch < '0' || ch > '7' { return .None }
+            val = val * 8 + (ch - '0').to_u64()
+            if val > 0xFFFF_FFFF { return .None }
+        }
+        return .Some(val)
+    }
+    // Decimal
+    if lower.len() > 10 { return .None }
+    let val: u64 = 0
+    for i in 0..lower.len() {
+        let ch = lower.byte(i)
+        if ch < '0' || ch > '9' { return .None }
+        val = val * 10 + (ch - '0').to_u64()
+        if val > 0xFFFF_FFFF { return .None }
+    }
+    .Some(val)
+}
+
+/// POSIX `inet_aton`-style obfuscated IPv4 parser handling 1..4-part decimal, octal, and hex literals
+/// (`2130706433`, `0x7f000001`, `0177.0.0.1`, `0x7f.0.0.1`, `127.1`, `127.0.1`).
+priv fn parse_obfuscated_ipv4(host: str) -> Option<[u8; 4]> {
+    let parts = host.split(".")
+    let n = parts.len()
+    if n == 0 || n > 4 { return .None }
+    let nums: Vec<u64> = []
+    for i in 0..n {
+        let .Some(v) = parse_c_ipv4_part(parts[i]) else { return .None }
+        nums.push(v)
+    }
+    match n {
+        1 => {
+            let v = nums[0]
+            .Some([
+                ((v >> 24) & 0xFF).to_u8(),
+                ((v >> 16) & 0xFF).to_u8(),
+                ((v >> 8) & 0xFF).to_u8(),
+                (v & 0xFF).to_u8(),
+            ])
+        }
+        2 => {
+            if nums[0] > 255 || nums[1] > 0xFF_FFFF { return .None }
+            .Some([
+                nums[0].to_u8(),
+                ((nums[1] >> 16) & 0xFF).to_u8(),
+                ((nums[1] >> 8) & 0xFF).to_u8(),
+                (nums[1] & 0xFF).to_u8(),
+            ])
+        }
+        3 => {
+            if nums[0] > 255 || nums[1] > 255 || nums[2] > 0xFFFF { return .None }
+            .Some([
+                nums[0].to_u8(),
+                nums[1].to_u8(),
+                ((nums[2] >> 8) & 0xFF).to_u8(),
+                (nums[2] & 0xFF).to_u8(),
+            ])
+        }
+        4 => {
+            if nums[0] > 255 || nums[1] > 255 || nums[2] > 255 || nums[3] > 255 { return .None }
+            .Some([nums[0].to_u8(), nums[1].to_u8(), nums[2].to_u8(), nums[3].to_u8()])
+        }
+        _ => .None
+    }
+}
+
+pub fn is_private_host(host: str) -> bool {
+    let clean = std.text.ascii_lower_str(strip_brackets(host))
+    if clean.is_empty() { return true }
+    if clean == "localhost" || clean == "localhost." || clean == "ip6-localhost" || clean == "ip6-loopback" {
+        return true
+    }
+    if clean.ends_with(".local")
+        || clean.ends_with(".internal")
+        || clean.ends_with(".localhost")
+        || clean.ends_with(".lan")
+        || clean.ends_with(".home.arpa")
+        || clean == "metadata.google.internal"
+    {
+        return true
+    }
+    let v4: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(clean)?) } catch { std.Malformed { .. } => .None }
+    if v4 is .Some(ip) {
+        return is_private_ipv4_octets(ip.octets())
+    }
+    let v6: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(clean)?) } catch { std.Malformed { .. } => .None }
+    if v6 is .Some(ip) {
+        return is_private_ipv6_octets(ip.octets())
+    }
+    if parse_obfuscated_ipv4(clean) is .Some(octs) {
+        return is_private_ipv4_octets(octs)
+    }
+    false
+}
+
+priv fn is_secret_param_name(name: str) -> bool {
+    let k = std.text.ascii_lower_str(name)
+    match k {
+        "token" | "api_key" | "apikey" | "key" | "secret" | "password" | "passwd"
+        | "auth" | "access_token" | "refresh_token" | "session" | "session_id"
+        | "sessionid" | "jwt" | "bearer" | "client_secret" | "private_key" | "sig" => true
+        _ => false
+    }
+}
+
+/// Redacts userinfo and secret query parameter values from a URL for safe logging/evidence.
+pub fn redact_url(raw: str) -> str {
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(raw)?) } catch { _ => .None }
+    let .Some(u) = parsed else { return "[unparseable-url]" }
+    let out = "${u.scheme}://"
+    if !u.userinfo.is_empty() {
+        out.push("[REDACTED]@")
+    }
+    out.push(u.host)
+    if u.port is .Some(p) {
+        out.push(":${p}")
+    }
+    out.push(u.path)
+    if u.query is .Some(q) {
+        out.push("?")
+        let parts = q.split("&")
+        for i in 0..parts.len() {
+            if i > 0 { out.push("&") }
+            let part = parts[i]
+            let eq: Option<u64> = try { .Some(part.find("=")?) } catch { _ => .None }
+            if eq is .Some(idx) {
+                let k = part[0..idx]
+                if is_secret_param_name(k) {
+                    out.push("${k}=[REDACTED]")
+                } else {
+                    out.push(part)
+                }
+            } else {
+                out.push(part)
+            }
+        }
+    }
+    out
+}
+
+/// Canonicalizes a URL for caching and deduplication (strips `#fragment`, lowercases scheme/host, drops default ports).
+pub fn canonicalize_url(raw: str) -> str {
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(raw)?) } catch { std.Malformed { .. } => .None }
+    let .Some(u) = parsed else { return raw.trim().clone() }
+    let scheme = std.text.ascii_lower_str(u.scheme)
+    let host = std.text.ascii_lower_str(u.host)
+    let out = "${scheme}://${host}"
+    if u.port is .Some(p) {
+        let is_default = (scheme == "http" && p == 80u16) || (scheme == "https" && p == 443u16)
+        if !is_default {
+            out.push(":${p}")
+        }
+    }
+    if u.path.is_empty() {
+        out.push("/")
+    } else {
+        out.push(u.path)
+    }
+    if u.query is .Some(q) {
+        out.push("?${q}")
+    }
+    out
+}
+
+/// Evaluates a URL against the default-deny SSRF/scheme/secret policy.
+/// Postcondition: when `allow_private == false && allow_unsafe == false`, a report with any
+/// critical/high finding is NEVER allowed and NEVER `Clean`.
+pub fn evaluate_url(raw_url: str, allow_private: bool = false, allow_unsafe: bool = false) -> GuardReport
+    ensures { r =>
+        (allow_private || allow_unsafe)
+            || (!has_blocking_finding(r.findings) && r.allowed)
+            || (has_blocking_finding(r.findings) && !r.allowed && r.verdict != .Clean)
+    }
+{
+    let findings: Vec<GuardFinding> = []
+    let safe_target = redact_url(raw_url)
+    find_hidden_unicode(raw_url, safe_target, mut findings)
+
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(raw_url)?) } catch { _ => .None }
+    let .Some(u) = parsed else {
+        findings.push(GuardFinding {
+            rule: "BG-URL-001"
+            severity: "critical"
+            target: safe_target.clone()
+            message: "Invalid or unparseable URL; only absolute http:// and https:// URLs are allowed."
+            evidence: "unparseable"
+        })
+        let score = score_findings(findings)
+        return GuardReport {
+            verdict: verdict_from_score(score)
+            score: score
+            allowed: false
+            normalized_target: safe_target
+            findings: move findings
+        }
+    }
+
+    if u.scheme != "http" && u.scheme != "https" {
+        findings.push(GuardFinding {
+            rule: "BG-URL-001"
+            severity: "critical"
+            target: safe_target.clone()
+            message: "Disallowed URL scheme '${u.scheme}'; only http and https are allowed."
+            evidence: "scheme=${u.scheme}"
+        })
+    }
+
+    if !allow_private && is_private_host(u.host) {
+        findings.push(GuardFinding {
+            rule: "BG-URL-002"
+            severity: "critical"
+            target: safe_target.clone()
+            message: "Blocked private, loopback, link-local, CGNAT, or metadata host '${u.host}'."
+            evidence: "host=${u.host}"
+        })
+    }
+
+    if !u.userinfo.is_empty() {
+        findings.push(GuardFinding {
+            rule: "BG-URL-003"
+            severity: "critical"
+            target: safe_target.clone()
+            message: "Embedded URL credentials (userinfo) are forbidden."
+            evidence: "userinfo=[REDACTED]"
+        })
+    }
+
+    if u.query is .Some(q) {
+        let parts = q.split("&")
+        for i in 0..parts.len() {
+            let part = parts[i]
+            let eq: Option<u64> = try { .Some(part.find("=")?) } catch { _ => .None }
+            let key = if eq is .Some(idx) { part[0..idx].clone() } else { part.clone() }
+            if is_secret_param_name(key) {
+                findings.push(GuardFinding {
+                    rule: "BG-URL-004"
+                    severity: "high"
+                    target: safe_target.clone()
+                    message: "Secret-bearing query parameter '${key}' is blocked."
+                    evidence: "${key}=[REDACTED]"
+                })
+            }
+        }
+    }
+
+    let score = score_findings(findings)
+    let verdict = verdict_from_score(score)
+    let blocked = has_blocking_finding(findings)
+    let allowed = if allow_unsafe { true } else { !blocked }
+    GuardReport {
+        verdict: verdict
+        score: score
+        allowed: allowed
+        normalized_target: safe_target
+        findings: move findings
+    }
+}
+
+/// Evaluates JavaScript code (e.g., for `evaluate`) against BG-JS-001..009 + BG-UNI-001.
+pub fn evaluate_script(script: str, allow_unsafe: bool = false) -> GuardReport {
+    let findings: Vec<GuardFinding> = []
+    find_hidden_unicode(script, "script", mut findings)
+    let lower = std.text.ascii_lower_str(script)
+
+    if lower.contains("document.cookie") {
+        findings.push(GuardFinding {
+            rule: "BG-JS-001"
+            severity: "critical"
+            target: "script"
+            message: "Cookie access via document.cookie is blocked."
+            evidence: "document.cookie"
+        })
+    }
+    if lower.contains("localstorage") || lower.contains("sessionstorage") {
+        findings.push(GuardFinding {
+            rule: "BG-JS-002"
+            severity: "high"
+            target: "script"
+            message: "Browser storage access (localStorage/sessionStorage) is blocked."
+            evidence: "web-storage"
+        })
+    }
+    if lower.contains("fetch(") {
+        findings.push(GuardFinding {
+            rule: "BG-JS-003"
+            severity: "high"
+            target: "script"
+            message: "Outbound network call via fetch() in script is blocked."
+            evidence: "fetch("
+        })
+    }
+    if lower.contains("xmlhttprequest") {
+        findings.push(GuardFinding {
+            rule: "BG-JS-004"
+            severity: "high"
+            target: "script"
+            message: "Outbound network call via XMLHttpRequest is blocked."
+            evidence: "XMLHttpRequest"
+        })
+    }
+    if lower.contains("websocket") {
+        findings.push(GuardFinding {
+            rule: "BG-JS-005"
+            severity: "high"
+            target: "script"
+            message: "WebSocket creation in script is blocked."
+            evidence: "WebSocket"
+        })
+    }
+    if lower.contains("sendbeacon") {
+        findings.push(GuardFinding {
+            rule: "BG-JS-006"
+            severity: "high"
+            target: "script"
+            message: "Exfiltration via navigator.sendBeacon is blocked."
+            evidence: "sendBeacon"
+        })
+    }
+    if lower.contains("process.env") {
+        findings.push(GuardFinding {
+            rule: "BG-JS-007"
+            severity: "critical"
+            target: "script"
+            message: "Environment secret access via process.env is blocked."
+            evidence: "process.env"
+        })
+    }
+    if lower.contains("password") || lower.contains("api_key") || lower.contains("bearer ") {
+        findings.push(GuardFinding {
+            rule: "BG-JS-008"
+            severity: "high"
+            target: "script"
+            message: "Potential credential or token literal in script."
+            evidence: "[REDACTED-SECRET-PATTERN]"
+        })
+    }
+    if lower.contains("eval(") || lower.contains("new function(") || lower.contains("function(") && lower.contains("return ") {
+        findings.push(GuardFinding {
+            rule: "BG-JS-009"
+            severity: "high"
+            target: "script"
+            message: "Dynamic code execution (eval/Function) is blocked."
+            evidence: "eval/Function"
+        })
+    }
+
+    let score = score_findings(findings)
+    let blocked = has_blocking_finding(findings)
+    GuardReport {
+        verdict: verdict_from_score(score)
+        score: score
+        allowed: if allow_unsafe { true } else { !blocked }
+        normalized_target: "script"
+        findings: move findings
+    }
+}
+
+/// Evaluates HTTP header lines (`Name: Value`) against BG-HDR-001.
+pub fn evaluate_headers(headers: [str], allow_unsafe: bool = false) -> GuardReport {
+    let findings: Vec<GuardFinding> = []
+    for i in 0..headers.len() {
+        let h = headers[i]
+        let colon: Option<u64> = try { .Some(h.find(":")?) } catch { _ => .None }
+        let name = if colon is .Some(idx) {
+            std.text.ascii_lower_str(h[0..idx].trim())
+        } else {
+            std.text.ascii_lower_str(h.trim())
+        }
+        let sensitive = match name {
+            "authorization" | "cookie" | "set-cookie" | "x-api-key" | "proxy-authorization" | "x-auth-token" => true
+            _ => false
+        }
+        if sensitive {
+            findings.push(GuardFinding {
+                rule: "BG-HDR-001"
+                severity: "critical"
+                target: "header"
+                line: i + 1
+                message: "Sensitive authentication header '${name}' is blocked."
+                evidence: "${name}: [REDACTED]"
+            })
+        }
+    }
+    let score = score_findings(findings)
+    let blocked = has_blocking_finding(findings)
+    GuardReport {
+        verdict: verdict_from_score(score)
+        score: score
+        allowed: if allow_unsafe { true } else { !blocked }
+        normalized_target: "headers"
+        findings: move findings
+    }
+}
+
+/// Evaluates CLI flags against BG-FLAG-001..007.
+pub fn evaluate_flags(flags: [str], allow_unsafe: bool = false) -> GuardReport {
+    let findings: Vec<GuardFinding> = []
+    for i in 0..flags.len() {
+        let f = std.text.ascii_lower_str(flags[i].trim())
+        if f == "--insecure" || f == "-k" {
+            findings.push(GuardFinding {
+                rule: "BG-FLAG-001"
+                severity: "critical"
+                target: "flag"
+                line: i + 1
+                message: "TLS verification bypass flag '${f}' is blocked."
+                evidence: f
+            })
+        } else if f == "--allow-private-networks" {
+            findings.push(GuardFinding {
+                rule: "BG-FLAG-002"
+                severity: "critical"
+                target: "flag"
+                line: i + 1
+                message: "Private network bypass flag '${f}' is blocked."
+                evidence: f
+            })
+        } else if f == "--allow-actions" {
+            findings.push(GuardFinding {
+                rule: "BG-FLAG-003"
+                severity: "high"
+                target: "flag"
+                line: i + 1
+                message: "Interactive mutation flag '${f}' is blocked by default."
+                evidence: f
+            })
+        } else if f.starts_with("--secret") {
+            findings.push(GuardFinding {
+                rule: "BG-FLAG-004"
+                severity: "critical"
+                target: "flag"
+                line: i + 1
+                message: "Secret-bearing CLI flag is blocked."
+                evidence: "--secret=[REDACTED]"
+            })
+        } else if f.starts_with("--cookie") {
+            findings.push(GuardFinding {
+                rule: "BG-FLAG-005"
+                severity: "high"
+                target: "flag"
+                line: i + 1
+                message: "Cookie injection CLI flag is blocked."
+                evidence: "--cookie=[REDACTED]"
+            })
+        } else if f.starts_with("--header") && (f.contains("authorization") || f.contains("cookie")) {
+            findings.push(GuardFinding {
+                rule: "BG-FLAG-006"
+                severity: "critical"
+                target: "flag"
+                line: i + 1
+                message: "Sensitive header CLI flag is blocked."
+                evidence: "--header=[REDACTED]"
+            })
+        } else if f == "--no-sandbox" {
+            findings.push(GuardFinding {
+                rule: "BG-FLAG-007"
+                severity: "critical"
+                target: "flag"
+                line: i + 1
+                message: "Sandbox disable flag '--no-sandbox' is blocked."
+                evidence: f
+            })
+        }
+    }
+    let score = score_findings(findings)
+    let blocked = has_blocking_finding(findings)
+    GuardReport {
+        verdict: verdict_from_score(score)
+        score: score
+        allowed: if allow_unsafe { true } else { !blocked }
+        normalized_target: "flags"
+        findings: move findings
+    }
+}
+
+/// Runs all requested checks from `GuardCheckArgs` and merges findings into a single `GuardReport`.
+pub fn evaluate_guard_check(args: GuardCheckArgs) -> GuardReport {
+    let all_findings: Vec<GuardFinding> = []
+    let target = "input"
+    if args.url is .Some(u) {
+        let r = evaluate_url(u, args.allow_private, args.allow_unsafe)
+        target = r.normalized_target
+        for i in 0..r.findings.len() {
+            all_findings.push(r.findings[i].clone())
+        }
+    }
+    if args.script is .Some(s) {
+        let r = evaluate_script(s, args.allow_unsafe)
+        for i in 0..r.findings.len() {
+            all_findings.push(r.findings[i].clone())
+        }
+    }
+    if args.headers is .Some(hs) {
+        let r = evaluate_headers(hs, args.allow_unsafe)
+        for i in 0..r.findings.len() {
+            all_findings.push(r.findings[i].clone())
+        }
+    }
+    if args.flags is .Some(fs) {
+        let r = evaluate_flags(fs, args.allow_unsafe)
+        for i in 0..r.findings.len() {
+            all_findings.push(r.findings[i].clone())
+        }
+    }
+    let score = score_findings(all_findings)
+    let blocked = has_blocking_finding(all_findings)
+    GuardReport {
+        verdict: verdict_from_score(score)
+        score: score
+        allowed: if args.allow_unsafe { true } else { !blocked }
+        normalized_target: target
+        findings: move all_findings
+    }
+}

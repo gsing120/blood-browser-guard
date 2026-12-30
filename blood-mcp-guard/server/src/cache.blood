@@ -1,0 +1,176 @@
+/// Content-addressed HashDoS-safe bounded LRU + TTL cache with optional atomic disk persistence.
+namespace blood_mcp_guard
+
+@derive(Eq, Show, std.Json)
+pub struct CacheEntry {
+    pub key: str
+    pub value: str
+    pub created_ns: u64
+    pub last_access_ns: u64
+    pub hits: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CacheStats {
+    pub entries: u64
+    pub max_entries: u64
+    pub ttl_ms: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+pub struct ContentCache {
+    priv map: std.SecureMap<str, CacheEntry>
+    pub max_entries: u64
+    pub ttl_ms: u64
+    pub cache_dir: Option<str>
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub evictions: u64 = 0
+}
+
+pub fn ContentCache.new(
+    max_entries: u64 = 256,
+    ttl_ms: u64 = 300_000,
+    cache_dir: Option<str> = .None,
+) -> ContentCache needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, CacheEntry> = std.SecureMap.with_capacity(max_entries)?
+    ContentCache {
+        map: move m
+        max_entries: if max_entries == 0 { 1 } else { max_entries }
+        ttl_ms: ttl_ms
+        cache_dir: cache_dir.clone()
+    }
+}
+
+pub fn ContentCache.new_deterministic(
+    max_entries: u64 = 256,
+    ttl_ms: u64 = 300_000,
+    cache_dir: Option<str> = .None,
+) -> ContentCache {
+    let key = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let m: std.SecureMap<str, CacheEntry> = std.SecureMap.with_key_and_capacity(key, max_entries)
+    ContentCache {
+        map: move m
+        max_entries: if max_entries == 0 { 1 } else { max_entries }
+        ttl_ms: ttl_ms
+        cache_dir: cache_dir.clone()
+    }
+}
+
+priv fn is_expired(created_ns: u64, now_ns: u64, ttl_ms: u64) -> bool {
+    if ttl_ms == 0 { return true }
+    let ttl_ns = ttl_ms * 1_000_000
+    if now_ns < created_ns { return false }
+    (now_ns - created_ns) > ttl_ns
+}
+
+pub fn ContentCache.get(mut c: ContentCache, key: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if c.map.get_cloned_str(key) is .Some(entry) {
+        if is_expired(entry.created_ns, now, c.ttl_ms) {
+            let _ = c.map.remove(key)
+        } else {
+            let updated = entry.clone()
+            updated.last_access_ns = now
+            updated.hits += 1
+            let val = updated.value.clone()
+            c.map.insert(key.clone(), move updated)
+            c.hits += 1
+            return .Some(val)
+        }
+    }
+    if c.cache_dir is .Some(dir) {
+        let path = "${dir}/${key}.json"
+        let loaded: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+        if loaded is .Some(raw) {
+            let parsed: Option<CacheEntry> = try { .Some(std.json.decode<CacheEntry>(raw)?) } catch { _ => .None }
+            if parsed is .Some(entry) {
+                if !is_expired(entry.created_ns, now, c.ttl_ms) {
+                    let updated = entry.clone()
+                    updated.last_access_ns = now
+                    updated.hits += 1
+                    let val = updated.value.clone()
+                    c.insert_mem(key.clone(), move updated)
+                    c.hits += 1
+                    return .Some(val)
+                }
+            }
+        }
+    }
+    c.misses += 1
+    .None
+}
+
+priv fn ContentCache.insert_mem(mut c: ContentCache, key: str, move entry: CacheEntry) {
+    if c.map.len() >= c.max_entries && !c.map.contains_str(key) {
+        // Evict least-recently-used entry.
+        let keys = c.map.keys_view()
+        let vals = c.map.values_view()
+        let victim_idx: u64 = 0
+        let oldest: u64 = std.u64.MAX
+        for i in 0..vals.len() {
+            if vals[i].last_access_ns < oldest {
+                oldest = vals[i].last_access_ns
+                victim_idx = i
+            }
+        }
+        if victim_idx < keys.len() {
+            let victim_key = keys[victim_idx].clone()
+            let _ = c.map.remove(victim_key)
+            c.evictions += 1
+        }
+    }
+    c.map.insert(key.clone(), move entry)
+}
+
+pub fn ContentCache.put(mut c: ContentCache, key: str, value: str) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let entry = CacheEntry {
+        key: key.clone()
+        value: value.clone()
+        created_ns: now
+        last_access_ns: now
+        hits: 0
+    }
+    if c.cache_dir is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        let path = "${dir}/${key}.json"
+        let encoded = std.json.encode(entry.clone())
+        let bs: [u8] = encoded
+        let _ = try { std.sys.Fs.write_atomic(path, bs)? } catch { _ => () }
+    }
+    c.insert_mem(key, move entry)
+}
+
+pub fn ContentCache.clear(mut c: ContentCache) {
+    c.map.clear()
+}
+
+pub fn ContentCache.stats(c: ContentCache) -> CacheStats {
+    CacheStats {
+        entries: c.map.len()
+        max_entries: c.max_entries
+        ttl_ms: c.ttl_ms
+        hits: c.hits
+        misses: c.misses
+        evictions: c.evictions
+    }
+}
+
+/// Deterministic SHA-256 cache key for `browser_fetch`.
+/// Explicitly excludes proxy URLs and credentials.
+pub fn browser_cache_key(
+    url: str,
+    profile: str,
+    outputs: str,
+    wait_until: str,
+    settle_ms: u64,
+    timeout_ms: u64,
+    selector: str,
+) -> str {
+    let canon = blood_mcp_core.canonicalize_url(url)
+    let raw = "browser_fetch|${canon}|${profile}|${outputs}|${wait_until}|${settle_ms}|${timeout_ms}|${selector}"
+    blood_mcp_core.sha256_hex_str(raw)
+}

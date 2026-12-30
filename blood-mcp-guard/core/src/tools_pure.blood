@@ -1,0 +1,136 @@
+/// Pure, zero-capability (`caps: []`, `needs {}`) MCP tool implementations.
+/// Includes zero-copy `std.json.Cursor` fast paths for 1 MiB payloads (`echo_large`, `hash_sha256`).
+namespace blood_mcp_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct NoopOut {
+    pub ok: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EchoOut {
+    pub text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EchoLargeOut {
+    pub bytes: u64
+    pub zero_copy_scan: bool
+    pub payload: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HashSha256Out {
+    pub bytes: u64
+    pub zero_copy_scan: bool
+    pub sha256: str
+}
+
+/// Pure `noop` tool handler (`needs {}`).
+pub fn handle_noop(args_raw: str) -> str fails { std.json.Bad } {
+    let _ = std.json.decode<NoopArgs>(args_raw)?
+    "{\"ok\":true}"
+}
+
+/// Pure `echo` tool handler (`needs {}`).
+pub fn handle_echo(args_raw: str) -> str fails { std.json.Bad } {
+    let args = std.json.decode<EchoArgs>(args_raw)?
+    std.json.encode(EchoOut { text: move args.text })
+}
+
+priv fn has_json_escape(bs: [u8]) -> bool {
+    for i in 0..bs.len() {
+        if bs[i] == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+/// Verifies zero-copy that `bs` is a JSON object whose ONLY field is `"payload"`,
+/// preserving `@std.Json(deny_unknown_fields: true)` on the zero-copy fast path.
+priv fn has_only_payload_field(bs: [u8]) -> bool fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bs)
+    let .Some(first) = cur.next_field()? else { return false }
+    if !first.key_eq("payload") {
+        return false
+    }
+    cur.next_field()? is .None
+}
+
+/// Zero-copy `std.json.Cursor` echo handler (`needs {}`).
+/// If the JSON string has no backslash escapes and no extra fields, `Cursor` gives a direct `[u8]`
+/// slice into `args_raw` with zero heap allocation for unescaping.
+pub fn handle_echo_large(args_raw: str) -> str fails { std.json.Bad } {
+    let bs: [u8] = args_raw
+    if has_only_payload_field(bs)? {
+        let cur = std.json.Cursor.new(bs)
+        let field_cur = cur.field("payload")?
+        let raw_slice = field_cur.as_str_raw()?
+        if !has_json_escape(raw_slice) {
+            // Fast path: raw_slice is already valid unescaped UTF-8 JSON string content.
+            // Build response directly into a pre-sized Bytes buffer without decoding/re-escaping.
+            let out = std.bytes.Bytes.with_capacity(raw_slice.len() + 64)
+            out.push_str("{\"bytes\":")
+            out.push_u64(raw_slice.len())
+            out.push_str(",\"zero_copy_scan\":true,\"payload\":\"")
+            out.push_bytes(raw_slice)
+            out.push_str("\"}")
+            let s: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+            if s is .Some(valid) {
+                return valid
+            }
+        }
+    }
+    // Escaped or schema-error fallback: full RFC 8259 decode + deny_unknown_fields check.
+    let args = std.json.decode<EchoLargeArgs>(args_raw)?
+    let n = args.payload.len()
+    std.json.encode(EchoLargeOut {
+        bytes: n
+        zero_copy_scan: false
+        payload: move args.payload
+    })
+}
+
+/// Zero-copy `std.json.Cursor` SHA-256 handler (`needs {}`).
+/// Hashes directly over the borrowed `[u8]` slice when unescaped (zero allocation!).
+pub fn handle_hash_sha256(args_raw: str) -> str fails { std.json.Bad } {
+    let bs: [u8] = args_raw
+    if has_only_payload_field(bs)? {
+        let cur = std.json.Cursor.new(bs)
+        let field_cur = cur.field("payload")?
+        let raw_slice = field_cur.as_str_raw()?
+        if !has_json_escape(raw_slice) {
+            let digest = sha256_hex(raw_slice)
+            return "{\"bytes\":${raw_slice.len()},\"zero_copy_scan\":true,\"sha256\":\"${digest}\"}"
+        }
+    }
+    let args = std.json.decode<HashSha256Args>(args_raw)?
+    let payload_bs: [u8] = args.payload
+    let digest = sha256_hex(payload_bs)
+    std.json.encode(HashSha256Out {
+        bytes: args.payload.len()
+        zero_copy_scan: false
+        sha256: digest
+    })
+}
+
+/// Pure `guard_check` tool handler (`needs {}`).
+pub fn handle_guard_check(args_raw: str) -> (str, u64) fails { std.json.Bad } {
+    let args = std.json.decode<GuardCheckArgs>(args_raw)?
+    let report = evaluate_guard_check(args)
+    let score = report.score
+    (std.json.encode(report), score)
+}
+
+/// Pure `receipt_verify` tool handler (`needs {}`).
+pub fn handle_receipt_verify(args_raw: str) -> str fails { std.json.Bad } {
+    let args = std.json.decode<ReceiptVerifyArgs>(args_raw)?
+    let key: Option<std.Redacted<str>> = if args.signing_key is .Some(k) {
+        .Some(std.Redacted.new(move k))
+    } else {
+        .None
+    }
+    let res = verify_receipt_chain(args.receipts, key)
+    std.json.encode(res)
+}

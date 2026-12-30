@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blood Session Replay — Local Synthetic Demo Page</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --danger: #f43f5e; --ok: #10b981; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+    header { position: sticky; top: 0; z-index: 20; background: rgba(15,23,42,0.95); border-bottom: 1px solid #334155; padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #1e293b; border: 1px solid #475569; color: var(--accent); }
+    #consent-banner { background: #172554; border-bottom: 2px solid var(--accent); padding: 14px 24px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+    main { max-width: 960px; margin: 0 auto; padding: 24px; }
+    section { background: var(--card); border: 1px solid #334155; border-radius: 12px; padding: 28px; margin-bottom: 32px; min-height: 420px; }
+    h1, h2 { margin-top: 0; }
+    .btn { cursor: pointer; padding: 10px 16px; border-radius: 8px; border: 1px solid #475569; background: #0ea5e9; color: #082f49; font-weight: 600; font-size: 14px; }
+    .btn.secondary { background: #334155; color: var(--text); }
+    .btn.danger { background: var(--danger); color: #fff; border-color: var(--danger); }
+    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 12px; }
+    label { display: block; margin-top: 12px; font-size: 14px; color: var(--muted); }
+    input, textarea { width: 100%; max-width: 420px; padding: 10px; margin-top: 4px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: var(--text); }
+    .price-box { font-size: 32px; font-weight: 700; color: var(--ok); margin: 16px 0; }
+    .faq-ans { display: none; padding: 12px; background: #0f172a; border-radius: 8px; margin-top: 8px; color: var(--muted); }
+    .faq-ans.open { display: block; }
+    .secret-box { margin-top: 14px; padding: 10px 14px; border: 1px dashed #f59e0b; border-radius: 8px; color: #fde68a; }
+    footer { text-align: center; color: var(--muted); padding: 48px 24px 96px; border-top: 1px solid #334155; }
+  </style>
+  <script defer src="/tracker.js"
+    data-project="demo"
+    data-endpoint="/v1/ingest"
+    data-consent-required="true"
+    data-mask-mode="balanced"
+    data-sample-rate="1.0"
+    data-synthetic="true"></script>
+</head>
+<body>
+  <div id="consent-banner">
+    <div>
+      <strong>Privacy &amp; Consent Gate (Default: Pending):</strong>
+      Zero beacons or storage until you accept synthetic demo recording.
+      <span id="consent-status" class="badge">consent: pending</span>
+    </div>
+    <div class="row" style="margin-top:0">
+      <button id="btn-accept" class="btn" type="button">Accept Synthetic Recording</button>
+      <button id="btn-decline" class="btn secondary" type="button">Decline</button>
+      <button id="btn-revoke" class="btn danger" type="button">Revoke Consent</button>
+    </div>
+  </div>
+
+  <header>
+    <div><strong>Blood Session Replay</strong> &middot; Local Synthetic Demo</div>
+    <div class="row" style="margin-top:0">
+      <a href="/" style="color:var(--accent);text-decoration:none;font-size:14px;">Open Replay Player &amp; Heatmaps &rarr;</a>
+    </div>
+  </header>
+
+  <main>
+    <section id="hero">
+      <h1>Free Session Replay &amp; Heatmaps You Own</h1>
+      <p>One tiny Blood binary. Your data stays on your disk forever. Masking and consent are enabled by default. This local page generates synthetic demo sessions only.</p>
+      <div class="row">
+        <button id="btn-view-pricing" class="btn" type="button">Jump to Pricing</button>
+        <button id="broken-cta" class="btn danger" type="button">Download Report (Broken Demo Button)</button>
+      </div>
+      <p style="color:var(--muted);font-size:13px;margin-top:16px;">Tip: Clicking the red broken button does nothing (0 DOM mutations), so clicking it once logs a <strong>dead click</strong> and clicking it 4x rapidly logs a <strong>rage click</strong>.</p>
+    </section>
+
+    <section id="privacy-form">
+      <h2>Masking Proof Form (Zero Keystroke Capture)</h2>
+      <p>Everything typed here is masked client-side AND scrubbed server-side by Blood's <code>caps: []</code> privacy core.</p>
+      <label for="inp-email">Synthetic Email
+        <input id="inp-email" type="email" placeholder="alice@example.com">
+      </label>
+      <label for="inp-pass">Synthetic Password
+        <input id="inp-pass" type="password" placeholder="Enter synthetic password">
+      </label>
+      <label for="inp-card">Synthetic Card Number
+        <input id="inp-card" name="cc-number" autocomplete="cc-number" placeholder="4111 2222 3333 4444">
+      </label>
+      <label for="inp-notes">Synthetic Notes
+        <textarea id="inp-notes" rows="3" placeholder="Private notes"></textarea>
+      </label>
+      <div class="secret-box" data-bsr-mask>Sensitive synthetic token 4111-1111-1111-1111 (data-bsr-mask)</div>
+    </section>
+
+    <section id="pricing">
+      <h2>Interactive Pricing &amp; DOM Mutations</h2>
+      <p>Toggling billing period or adding seats mutates the DOM so <code>MutationObserver</code> records live deltas.</p>
+      <div class="row">
+        <button id="btn-monthly" class="btn" type="button">Monthly</button>
+        <button id="btn-annual" class="btn secondary" type="button">Annual (Save 20%)</button>
+        <button id="btn-add-cart" class="btn" type="button">Start Self-Hosted Trial</button>
+      </div>
+      <div id="price-display" class="price-box">$0 / month (Self-Hosted Forever)</div>
+      <div id="cart-status" style="color:var(--muted);">Trial clicks: <span id="cart-count">0</span></div>
+    </section>
+
+    <section id="faq">
+      <h2>FAQ Accordion (Scroll &amp; DOM Delta Proof)</h2>
+      <button id="btn-faq-1" class="btn secondary" type="button">How long are sessions kept?</button>
+      <div id="faq-1" class="faq-ans">Forever on your own disk by default (<code>--retention-days 0</code>), unlike Microsoft Clarity's 30-day hard deletion.</div>
+      <div style="height:16px"></div>
+      <button id="btn-faq-2" class="btn secondary" type="button">Are keystrokes ever recorded?</button>
+      <div id="faq-2" class="faq-ans">Never. The tracker never reads <code>e.key</code>, <code>e.code</code>, or input characters, and the Blood server enforces <code>masked == true</code> with <code>ensures</code> contracts.</div>
+    </section>
+  </main>
+
+  <footer id="footer">
+    <p>Blood Session Replay v0.1.0 &middot; MIT License &middot; Local Synthetic Demo Only</p>
+  </footer>
+
+  <script>
+    (function () {
+      var statusEl = document.getElementById("consent-status");
+      function refreshBadge() {
+        if (!window.bsr) return;
+        var st = window.bsr("state");
+        statusEl.textContent = "consent: " + st.consent + (st.active ? " (recording)" : " (idle)");
+      }
+      document.getElementById("btn-accept").addEventListener("click", function () {
+        if (window.bsr) window.bsr("consent", "granted");
+        refreshBadge();
+      });
+      document.getElementById("btn-decline").addEventListener("click", function () {
+        if (window.bsr) window.bsr("consent", "denied");
+        refreshBadge();
+      });
+      document.getElementById("btn-revoke").addEventListener("click", function () {
+        if (window.bsr) window.bsr("consent", "denied");
+        refreshBadge();
+      });
+      document.getElementById("btn-view-pricing").addEventListener("click", function () {
+        if (window.bsr) window.bsr("event", "view_pricing");
+        document.getElementById("pricing").scrollIntoView({ behavior: "instant" });
+      });
+      document.getElementById("btn-monthly").addEventListener("click", function () {
+        document.getElementById("price-display").textContent = "$0 / month (Self-Hosted Forever)";
+        if (window.bsr) window.bsr("event", "view_pricing");
+      });
+      document.getElementById("btn-annual").addEventListener("click", function () {
+        document.getElementById("price-display").textContent = "$0 / year (Self-Hosted Forever + Unlimited MCP)";
+        if (window.bsr) window.bsr("event", "view_pricing");
+      });
+      var cartN = 0;
+      document.getElementById("btn-add-cart").addEventListener("click", function () {
+        cartN++;
+        document.getElementById("cart-count").textContent = String(cartN);
+        if (window.bsr) window.bsr("event", "click_cta");
+      });
+      document.getElementById("btn-faq-1").addEventListener("click", function () {
+        document.getElementById("faq-1").classList.toggle("open");
+      });
+      document.getElementById("btn-faq-2").addEventListener("click", function () {
+        document.getElementById("faq-2").classList.toggle("open");
+      });
+      /* Deliberately broken no-op CTA for rage/dead click verification */
+      document.getElementById("broken-cta").addEventListener("click", function () {});
+      window.addEventListener("load", refreshBadge);
+    })();
+  </script>
+</body>
+</html>

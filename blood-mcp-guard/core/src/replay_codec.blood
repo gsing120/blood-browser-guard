@@ -1,0 +1,36 @@
+/// Pure deterministic JSONL session tape codec for `--record` / `--replay` (`caps: []`).
+namespace blood_mcp_core
+
+@derive(Eq, Show, std.Json)
+pub struct TapeEntry {
+    pub seq: u64
+    pub tool: str
+    pub args_raw: str
+    pub timestamp_ns: u64
+    pub result_text: str
+    pub is_error: bool
+    pub guard_score: u64
+    pub cache_hit: bool
+    pub receipt_sha256: str
+}
+
+pub fn encode_tape_line(entry: TapeEntry) -> str {
+    std.json.encode(entry)
+}
+
+pub fn decode_tape_line(line: str) -> TapeEntry fails { std.json.Bad } {
+    std.json.decode<TapeEntry>(line)?
+}
+
+pub fn parse_tape_jsonl(content: str) -> Vec<TapeEntry> fails { std.json.Bad } {
+    let entries: Vec<TapeEntry> = []
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        entries.push(decode_tape_line(trimmed)?)
+    }
+    entries
+}

@@ -1,0 +1,16 @@
+// blood-session-replay workspace: capability-isolated self-hosted session replay,
+// heatmap aggregation, and Blood MCP query server.
+//
+// `core` (`blood_replay_core`) is pinned to `caps: []` so the Blood compiler statically
+// proves that wire/storage schemas, server-side privacy scrubbing, rage/dead-click
+// detection, click/scroll heatmap aggregation, funnel evaluation, and zstd/gzip frame
+// encoding cannot invoke Fs, Net, Process, Env, or Clock.
+Workspace {
+    toolchain: "0.0.27"
+    members: ["core", "server"]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,174 @@
+/// Pure hash-chained provenance receipt builder and offline verifier (`caps: []`).
+///
+/// NOTE: Blood `std.crypto` is pre-alpha and unaudited; receipts provide audit/integrity
+/// evidence for development and testing, NOT production cryptographic signatures.
+namespace blood_mcp_core
+
+pub const GENESIS_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    let bs: [u8] = s
+    sha256_hex(bs)
+}
+
+pub fn hmac_sha256_hex(key: std.Redacted<str>, data: [u8]) -> str {
+    let k: [u8] = key.expose().to_owned()
+    std.enc.hex_32(std.crypto.hmac_sha256(k, data))
+}
+
+priv fn canonical_receipt_payload(
+    seq: u64,
+    prev_hash: str,
+    tool: str,
+    args_sha256: str,
+    result_sha256: str,
+    effect: ToolEffect,
+    guard_score: u64,
+    cache_hit: bool,
+    timestamp_ns: u64,
+) -> str {
+    let hit = if cache_hit { "1" } else { "0" }
+    "${seq}|${prev_hash}|${tool}|${args_sha256}|${result_sha256}|${effect_name(effect)}|${guard_score}|${hit}|${timestamp_ns}"
+}
+
+pub fn build_receipt(
+    seq: u64,
+    prev_hash: str,
+    tool: str,
+    args_bytes: [u8],
+    result_bytes: [u8],
+    effect: ToolEffect,
+    guard_score: u64,
+    cache_hit: bool,
+    timestamp_ns: u64,
+    signing_key: Option<std.Redacted<str>> = .None,
+) -> ProvenanceReceipt {
+    let args_h = sha256_hex(args_bytes)
+    let res_h = sha256_hex(result_bytes)
+    let payload = canonical_receipt_payload(
+        seq, prev_hash, tool, args_h, res_h, effect, guard_score, cache_hit, timestamp_ns
+    )
+    let payload_bs: [u8] = payload
+    let receipt_h = sha256_hex(payload_bs)
+    let mac: Option<str> = if signing_key is .Some(key) {
+        .Some(hmac_sha256_hex(key, payload_bs))
+    } else {
+        .None
+    }
+    ProvenanceReceipt {
+        seq: seq
+        prev_hash: prev_hash.clone()
+        tool: tool.clone()
+        args_sha256: args_h
+        result_sha256: res_h
+        effect: effect
+        guard_score: guard_score
+        cache_hit: cache_hit
+        timestamp_ns: timestamp_ns
+        receipt_sha256: receipt_h
+        hmac_sha256: mac
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReceiptVerifyResult {
+    pub valid: bool
+    pub checked: u64
+    pub failed_index: Option<u64> = .None
+    pub reason: str
+}
+
+/// Verifies a hash-chained sequence of `ProvenanceReceipt` entries offline.
+pub fn verify_receipt_chain(
+    receipts: [ProvenanceReceipt],
+    signing_key: Option<std.Redacted<str>> = .None,
+) -> ReceiptVerifyResult {
+    if receipts.is_empty() {
+        return ReceiptVerifyResult {
+            valid: true
+            checked: 0
+            reason: "empty chain"
+        }
+    }
+    let expected_prev = GENESIS_HASH.clone()
+    for i in 0..receipts.len() {
+        let r = receipts[i]
+        if i == 0 && r.seq == 1 {
+            if r.prev_hash != expected_prev {
+                return ReceiptVerifyResult {
+                    valid: false
+                    checked: i
+                    failed_index: .Some(i)
+                    reason: "genesis prev_hash mismatch at index 0"
+                }
+            }
+        } else if i > 0 {
+            if r.prev_hash != expected_prev {
+                return ReceiptVerifyResult {
+                    valid: false
+                    checked: i
+                    failed_index: .Some(i)
+                    reason: "prev_hash chain break at index ${i}"
+                }
+            }
+            if r.seq != receipts[i - 1].seq + 1 {
+                return ReceiptVerifyResult {
+                    valid: false
+                    checked: i
+                    failed_index: .Some(i)
+                    reason: "non-monotonic seq at index ${i}"
+                }
+            }
+        }
+        let payload = canonical_receipt_payload(
+            r.seq,
+            r.prev_hash,
+            r.tool,
+            r.args_sha256,
+            r.result_sha256,
+            r.effect,
+            r.guard_score,
+            r.cache_hit,
+            r.timestamp_ns,
+        )
+        let payload_bs: [u8] = payload
+        let expected_hash = sha256_hex(payload_bs)
+        if r.receipt_sha256 != expected_hash {
+            return ReceiptVerifyResult {
+                valid: false
+                checked: i
+                failed_index: .Some(i)
+                reason: "receipt_sha256 mismatch at index ${i}"
+            }
+        }
+        if signing_key is .Some(key) {
+            let .Some(got_mac) = r.hmac_sha256 else {
+                return ReceiptVerifyResult {
+                    valid: false
+                    checked: i
+                    failed_index: .Some(i)
+                    reason: "missing hmac_sha256 at index ${i}"
+                }
+            }
+            let expected_mac = hmac_sha256_hex(key, payload_bs)
+            if got_mac != expected_mac {
+                return ReceiptVerifyResult {
+                    valid: false
+                    checked: i
+                    failed_index: .Some(i)
+                    reason: "hmac_sha256 mismatch at index ${i}"
+                }
+            }
+        }
+        expected_prev = r.receipt_sha256.clone()
+    }
+    ReceiptVerifyResult {
+        valid: true
+        checked: receipts.len()
+        reason: "ok"
+    }
+}

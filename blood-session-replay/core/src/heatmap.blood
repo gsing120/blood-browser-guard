@@ -1,0 +1,230 @@
+/// Pure normalized click heatmap and scroll-depth reach curve aggregators (`caps: []`).
+namespace blood_replay_core
+
+@derive(Eq, Show)
+pub struct ClickRecord {
+    pub nx: u32
+    pub ny: u32
+    pub selector: str
+    pub is_rage: bool
+    pub is_dead: bool
+}
+
+priv fn clamp_grid(grid: u32) -> u32 {
+    if grid < 16 {
+        16
+    } else if grid > 100 {
+        100
+    } else {
+        grid
+    }
+}
+
+priv fn project_coord(norm: u32, grid: u32) -> u32 {
+    let clamped = if norm > 10000 { 10000 } else { norm }
+    let idx = (clamped.to_u64() * grid.to_u64()) / 10000
+    if idx >= grid.to_u64() {
+        grid - 1
+    } else {
+        idx.to_u32()
+    }
+}
+
+/// Projects normalized clicks onto a `grid x grid` sparse matrix and ranks top-15 element hotspots.
+pub fn aggregate_clicks(
+    path: str,
+    grid_req: u32,
+    clicks: [ClickRecord],
+    sessions_counted: u64,
+    ref_doc_w: u32,
+    ref_doc_h: u32,
+) -> ClickHeatmap {
+    let grid = clamp_grid(grid_req)
+    let total_cells = grid.to_u64() * grid.to_u64()
+    let counts: Vec<u64> = []
+    let rages: Vec<u64> = []
+    let deads: Vec<u64> = []
+    let z: u64 = 0
+    while z < total_cells {
+        counts.push(0)
+        rages.push(0)
+        deads.push(0)
+        z += 1
+    }
+
+    let sel_map = std.Map.new<str, SelectorHotspot>()
+    let total_clicks: u64 = 0
+    let total_rage: u64 = 0
+    let total_dead: u64 = 0
+
+    let i: u64 = 0
+    while i < clicks.len() {
+        let c = clicks[i]
+        let gx = project_coord(c.nx, grid)
+        let gy = project_coord(c.ny, grid)
+        let flat = gy.to_u64() * grid.to_u64() + gx.to_u64()
+        counts[flat] += 1
+        total_clicks += 1
+        if c.is_rage {
+            rages[flat] += 1
+            total_rage += 1
+        }
+        if c.is_dead {
+            deads[flat] += 1
+            total_dead += 1
+        }
+        let sel = if c.selector.is_empty() { "(unknown)" } else { c.selector.clone() }
+        let existing: Option<SelectorHotspot> = try {
+            .Some(sel_map.get(sel)?.clone())
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let cur = match existing {
+            .Some(h) => SelectorHotspot {
+                selector: h.selector.clone()
+                clicks: h.clicks + 1
+                rage_clicks: h.rage_clicks + (if c.is_rage { 1 } else { 0 })
+                dead_clicks: h.dead_clicks + (if c.is_dead { 1 } else { 0 })
+            }
+            .None => SelectorHotspot {
+                selector: sel.clone()
+                clicks: 1
+                rage_clicks: if c.is_rage { 1 } else { 0 }
+                dead_clicks: if c.is_dead { 1 } else { 0 }
+            }
+        }
+        sel_map.insert(sel, move cur)
+        i += 1
+    }
+
+    let cells: Vec<ClickCell> = []
+    let max_count: u64 = 0
+    let gy: u64 = 0
+    while gy < grid.to_u64() {
+        let gx: u64 = 0
+        while gx < grid.to_u64() {
+            let flat = gy * grid.to_u64() + gx
+            if counts[flat] > 0 {
+                if counts[flat] > max_count {
+                    max_count = counts[flat]
+                }
+                cells.push(ClickCell {
+                    gx: gx.to_u32()
+                    gy: gy.to_u32()
+                    count: counts[flat]
+                    rage_count: rages[flat]
+                    dead_count: deads[flat]
+                })
+            }
+            gx += 1
+        }
+        gy += 1
+    }
+
+    // Extract hotspots and sort descending by clicks (selection sort for top 15)
+    let all_hotspots: Vec<SelectorHotspot> = []
+    for (_, val) in sel_map.entries() {
+        all_hotspots.push(val.clone())
+    }
+    let hotspots: Vec<SelectorHotspot> = []
+    let used: Vec<bool> = []
+    let u: u64 = 0
+    while u < all_hotspots.len() {
+        used.push(false)
+        u += 1
+    }
+    let pick: u64 = 0
+    while pick < 15 && pick < all_hotspots.len() {
+        let best_idx: u64 = 0
+        let found = false
+        let k: u64 = 0
+        while k < all_hotspots.len() {
+            if !used[k] {
+                if !found || all_hotspots[k].clicks > all_hotspots[best_idx].clicks {
+                    best_idx = k
+                    found = true
+                }
+            }
+            k += 1
+        }
+        if !found {
+            break
+        }
+        used[best_idx] = true
+        hotspots.push(all_hotspots[best_idx].clone())
+        pick += 1
+    }
+
+    ClickHeatmap {
+        path: scrub_path(path)
+        grid: grid
+        total_clicks: total_clicks
+        total_rage: total_rage
+        total_dead: total_dead
+        max_count: max_count
+        sessions_counted: sessions_counted
+        ref_doc_w: ref_doc_w
+        ref_doc_h: ref_doc_h
+        cells: move cells
+        hotspots: move hotspots
+    }
+}
+
+/// Computes a 101-point scroll-depth reach curve (`0..=100%`) and fold milestones.
+pub fn aggregate_scroll(path: str, session_max_depths: [u32]) -> ScrollHeatmap {
+    let n = session_max_depths.len()
+    let buckets: Vec<u64> = []
+    let b: u64 = 0
+    while b <= 100 {
+        buckets.push(0)
+        b += 1
+    }
+
+    let sorted: Vec<u32> = []
+    let i: u64 = 0
+    while i < n {
+        let d = if session_max_depths[i] > 100 { 100 } else { session_max_depths[i] }
+        sorted.push(d)
+        let k: u64 = 0
+        while k <= d.to_u64() {
+            buckets[k] += 1
+            k += 1
+        }
+        i += 1
+    }
+
+    // Insertion sort `sorted` for exact median
+    let s: u64 = 1
+    while s < sorted.len() {
+        let key = sorted[s]
+        let j = s
+        while j > 0 && sorted[j - 1] > key {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = key
+        s += 1
+    }
+
+    let median: u32 = if n == 0 { 0 } else { sorted[n / 2] }
+    let reach_pct: Vec<f64> = []
+    let denom = if n == 0 { 1.0 } else { n.to_f64() }
+    let r: u64 = 0
+    while r <= 100 {
+        let pct = if n == 0 { 0.0 } else { (buckets[r].to_f64() * 100.0) / denom }
+        reach_pct.push(pct)
+        r += 1
+    }
+
+    ScrollHeatmap {
+        path: scrub_path(path)
+        sessions_counted: n
+        median_depth_pct: median
+        p25_reach_pct: reach_pct[25]
+        p50_reach_pct: reach_pct[50]
+        p75_reach_pct: reach_pct[75]
+        p90_reach_pct: reach_pct[90]
+        p100_reach_pct: reach_pct[100]
+        reach_pct: move reach_pct
+    }
+}

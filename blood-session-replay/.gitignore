@@ -1,0 +1,8 @@
+bin/
+data/
+.blood/
+*.bsr
+*.log
+__pycache__/
+*.pyc
+node_modules/

@@ -1,0 +1,7 @@
+/// Standalone negative compile-fail fixture proving `caps: []` rejects host `std.sys.Fs` access.
+Package {
+    name: "blood_replay_effect_proof"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

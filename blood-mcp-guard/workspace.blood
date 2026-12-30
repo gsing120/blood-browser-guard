@@ -1,0 +1,9 @@
+// blood-mcp-guard workspace: capability-isolated Blood MCP framework + server.
+//
+// `core` (`blood_mcp_core`) is pinned to `caps: []` so the Blood compiler statically
+// proves that typed schemas, safety gate rules, cache key derivation, provenance
+// verification, and pure benchmark tools cannot invoke Fs, Net, Process, Env, or Clock.
+Workspace {
+    toolchain: "0.0.27"
+    members: ["core", "server"]
+}

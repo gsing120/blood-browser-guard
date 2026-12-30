@@ -1,0 +1,204 @@
+/// Hermetic integration tests for `blood_replay_server`:
+/// - `http.call` over `ReplayHttpApp` with `MemFs` & `Clock.Test`
+/// - Consent rejection (403), masking end-to-end, gzip ingestion, GDPR DELETE (404)
+/// - Crash-tail recovery on `.bsr` logs
+/// - Dual-protocol Blood MCP (`2026-07-28` + `2024-11-05`) over `Stdio.Capture`
+namespace blood_replay_server
+
+priv fn sample_granted_batch(sid: str, include_rage: bool) -> blood_replay_core.BatchEnvelope {
+    let root = blood_replay_core.VNode {
+        id: 1
+        tag: "div"
+        c: [
+            blood_replay_core.VNode { id: 2, tag: "script", x: "alert(1)" }
+            blood_replay_core.VNode {
+                id: 3
+                tag: "input"
+                a: [
+                    blood_replay_core.AttrPair { k: "type", v: "password" }
+                    blood_replay_core.AttrPair { k: "value", v: "TopSecretPass!" }
+                ]
+            }
+            blood_replay_core.VNode { id: 4, tag: "p", x: "Contact synthetic@example.com" }
+        ]
+    }
+    let evs: Vec<blood_replay_core.ReplayEvent> = [
+        blood_replay_core.ReplayEvent { t: 0, k: "snap", root: .Some(move root) }
+        blood_replay_core.ReplayEvent { t: 100, k: "input", target_id: 3, input_type: "password", len_bucket: "long", masked: false }
+        blood_replay_core.ReplayEvent { t: 200, k: "scroll", scroll_y: 800, depth_pct: 65, doc_h: 2400, vp_h: 720 }
+        blood_replay_core.ReplayEvent { t: 300, k: "custom", name: "view_pricing" }
+    ]
+    if include_rage {
+        evs.push(blood_replay_core.ReplayEvent { t: 400, k: "click", x: 300, y: 400, nx: 2500, ny: 1800, target_id: 14, tag: "button", selector: "button#broken-cta", interactive: true })
+        evs.push(blood_replay_core.ReplayEvent { t: 550, k: "click", x: 302, y: 401, nx: 2510, ny: 1805, target_id: 14, tag: "button", selector: "button#broken-cta", interactive: true })
+        evs.push(blood_replay_core.ReplayEvent { t: 700, k: "click", x: 300, y: 399, nx: 2500, ny: 1798, target_id: 14, tag: "button", selector: "button#broken-cta", interactive: true })
+        evs.push(blood_replay_core.ReplayEvent { t: 2000, k: "custom", name: "click_cta" })
+    }
+    blood_replay_core.BatchEnvelope {
+        v: 1
+        project: "demo"
+        session_id: sid.clone()
+        page_id: "p_0001"
+        seq: 1
+        sent_at_ms: 1735530000000
+        url_path: "/demo?token=secret123"
+        viewport: blood_replay_core.Viewport { w: 1280, h: 720, dpr: 1.0 }
+        doc: blood_replay_core.DocSize { w: 1280, h: 2400 }
+        consent: "granted"
+        mask_mode: "balanced"
+        synthetic: true
+        events: move evs
+    }
+}
+
+test "http ingest, consent gate, masking, heatmaps, funnels, and GDPR delete" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let store = ReplayStore.open(StoreConfig { data_dir: "/mem/data", codec: .Zstd, retention_days: 0 })?
+        let state = std.sync.Shared.new_mutex<ServerState>(ServerState {
+            store: move store
+            http_cfg: HttpServerConfig { assets_dir: "/mem/web" }
+        })
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { ReplayHttpApp(state) } {
+            // 1. Health check
+            let h = http.call(.Get, "/health")
+            assert h.status == 200
+            let hbody = blood_replay_core.bytes_to_str_lossy(h.body.as_bytes())
+            assert std.text.contains(hbody, "\"retention\":\"forever\"")
+
+            // 2. Pending consent MUST be rejected with 403 and write 0 sessions
+            let pending_json = std.json.encode(blood_replay_core.BatchEnvelope {
+                project: "demo"
+                session_id: "s_pending_01"
+                consent: "pending"
+                events: []
+            })
+            let rej = http.call(.Post, "/v1/ingest", "Content-Type: application/json\r\n", pending_json)
+            assert rej.status == 403
+
+            // 3. Invalid session ID (path traversal) rejected with 400
+            let bad_id_json = std.json.encode(blood_replay_core.BatchEnvelope {
+                project: "demo"
+                session_id: "../etc/passwd"
+                consent: "granted"
+                events: []
+            })
+            let bad_resp = http.call(.Post, "/v1/ingest", "Content-Type: application/json\r\n", bad_id_json)
+            assert bad_resp.status == 400
+
+            // 4. Valid granted batch accepted with 202
+            let body1 = std.json.encode(sample_granted_batch("s_http_001", true))
+            let ok1 = http.call(.Post, "/v1/ingest", "Content-Type: application/json\r\n", body1)
+            assert ok1.status == 202
+            let ack1 = std.json.decode<IngestAck>(blood_replay_core.bytes_to_str_lossy(ok1.body.as_bytes()))?
+            assert ack1.accepted
+            assert ack1.rage_clicks == 1
+            assert ack1.dead_clicks == 3
+
+            // 5. Fetch session detail and verify masking + query stripping + script stripping
+            let det_resp = http.call(.Get, "/v1/sessions/s_http_001")
+            assert det_resp.status == 200
+            let det_txt = blood_replay_core.bytes_to_str_lossy(det_resp.body.as_bytes())
+            assert !std.text.contains(det_txt, "TopSecretPass!")
+            assert !std.text.contains(det_txt, "synthetic@example.com")
+            assert !std.text.contains(det_txt, "secret123")
+            assert !std.text.contains(det_txt, "alert(1)")
+
+            // 6. Click heatmap, scroll heatmap, frustration, funnel, stats
+            let chm = http.call(.Get, "/v1/heatmaps/click?path=/demo&grid=32")
+            assert chm.status == 200
+            let chm_obj = std.json.decode<blood_replay_core.ClickHeatmap>(blood_replay_core.bytes_to_str_lossy(chm.body.as_bytes()))?
+            assert chm_obj.total_clicks == 3
+            assert chm_obj.total_rage == 1
+
+            let shm = http.call(.Get, "/v1/heatmaps/scroll?path=/demo")
+            assert shm.status == 200
+            let shm_obj = std.json.decode<blood_replay_core.ScrollHeatmap>(blood_replay_core.bytes_to_str_lossy(shm.body.as_bytes()))?
+            assert shm_obj.sessions_counted == 1
+            assert shm_obj.median_depth_pct == 65
+
+            let f_req = std.json.encode(blood_replay_core.FunnelRequest {
+                steps: ["/demo", "custom:view_pricing", "custom:click_cta"]
+            })
+            let f_resp = http.call(.Post, "/v1/funnels", "Content-Type: application/json\r\n", f_req)
+            assert f_resp.status == 200
+            let f_obj = std.json.decode<blood_replay_core.FunnelReport>(blood_replay_core.bytes_to_str_lossy(f_resp.body.as_bytes()))?
+            assert f_obj.steps.len() == 3
+            assert f_obj.steps[2].sessions == 1
+
+            // 7. GDPR DELETE permanently erases session and returns 404 on re-fetch
+            let del = http.call(.Delete, "/v1/sessions/s_http_001")
+            assert del.status == 200
+            let gone = http.call(.Get, "/v1/sessions/s_http_001")
+            assert gone.status == 404
+        }
+    }
+}
+
+test "store recovers committed frames despite crash-truncated tail bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let store = ReplayStore.open(StoreConfig { data_dir: "/crash/data", codec: .Zstd, retention_days: 0 })?
+        let _ = store.ingest_batch(sample_granted_batch("s_crash_01", false))?
+
+        // Append 11 garbage/partial bytes simulating power loss mid-write
+        let fd = std.sys.Fs.open("/crash/data/sessions/s_crash_01.bsr", std.sys.OpenHow.Append)?
+        let partial: [u8; 11] = [0x42, 0x53, 0x52, 0x31, 0x01, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00]
+        {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, partial)?
+        }
+
+        // Reopen store from disk -> committed frame 1 still recovers cleanly!
+        let reopened = ReplayStore.open(StoreConfig { data_dir: "/crash/data", codec: .Zstd, retention_days: 0 })?
+        let det = reopened.get_session_detail("s_crash_01")
+        assert det.is_some()
+        if det is .Some(d) {
+            assert d.events.len() == 4
+            assert d.truncated_tail_bytes == 11
+        }
+    }
+}
+
+test "dual-era Blood MCP serves server/discover and tool calls over stdio" {
+    // 1. Modern 2026-07-28 stateless server/discover + tools/list + tools/call
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        let store = ReplayStore.open(StoreConfig { data_dir: "/mcp/data", codec: .Zstd, retention_days: 0 })?
+        let _ = store.ingest_batch(sample_granted_batch("s_mcp_001", true))?
+
+        let modern_feed = """
+{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"storage_stats","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_frustration","arguments":{"path":"/demo","kind":"rage"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+"""
+        std.sys.Stdio.Capture.feed_text(modern_feed)
+        let rc = run_mcp_stdio(StoreConfig { data_dir: "/mcp/data", codec: .Zstd, retention_days: 0 })
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "\"2026-07-28\"")
+        assert std.text.contains(out, "\"list_sessions\"")
+        assert std.text.contains(out, "\"get_click_heatmap\"")
+        assert std.text.contains(out, "forever")
+        assert std.text.contains(out, "button#broken-cta")
+    }
+
+    // 2. Legacy 2024-11-05 initialize + tools/list + tools/call
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        let store = ReplayStore.open(StoreConfig { data_dir: "/mcp_leg/data", codec: .Zstd, retention_days: 0 })?
+        let _ = store.ingest_batch(sample_granted_batch("s_mcp_002", true))?
+
+        let legacy_feed = """
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"storage_stats","arguments":{}}}
+"""
+        std.sys.Stdio.Capture.feed_text(legacy_feed)
+        let rc = run_mcp_stdio(StoreConfig { data_dir: "/mcp_leg/data", codec: .Zstd, retention_days: 0 })
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "\"list_sessions\"")
+        assert std.text.contains(out, "forever")
+    }
+}

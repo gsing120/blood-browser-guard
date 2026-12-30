@@ -1,0 +1,16 @@
+/// `blood-session-replay` single-binary HTTP ingestion/storage/player server
+/// and built-in dual-protocol Blood MCP query interface.
+Package {
+    name: "blood_replay_server"
+    version: "0.1.0"
+    entry: "blood_replay_server.main"
+    src: "src"
+    caps: [.Stdio, .Clock, .Fs, .Env, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "blood_replay_core", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

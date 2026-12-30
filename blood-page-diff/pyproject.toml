@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blood-page-diff"
+version = "0.1.0"
+description = "Fetch, snapshot with SHA-256 provenance, diff, and alert on public web page changes via blood-browser-guard."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+blood-page-diff = "blood_page_diff.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["blood_page_diff*"]

@@ -1,0 +1,9 @@
+/// Deliberately illegal pure tool attempting hidden filesystem access.
+/// `blood check` MUST reject this file with a compile-time effect/capability error.
+namespace effect_proof_bad
+
+pub fn illegal_pure_tool() -> str fails { std.sys.IoError, std.Malformed } {
+    // Declared pure (no `needs { std.sys.Fs }`, and package has `caps: []`):
+    // The Blood compiler statically rejects this call.
+    std.sys.Fs.read_text("/etc/hosts")?
+}

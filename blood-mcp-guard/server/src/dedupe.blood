@@ -1,0 +1,60 @@
+/// URL canonicalization and batch deduplication for `blood_mcp_guard`.
+namespace blood_mcp_guard
+
+/// A deduplicated group mapping one canonical key to all input indices that share it.
+@derive(Eq, Show)
+pub struct DedupeGroup {
+    pub key: str
+    pub first_index: u64
+    pub indices: Vec<u64>
+}
+
+/// Groups an array of keys preserving first-seen order so duplicate items execute once.
+pub fn dedupe_keys(keys: [str]) -> Vec<DedupeGroup> needs { std.sys.Random } fails { std.sys.IoError } {
+    let groups: Vec<DedupeGroup> = []
+    let key_to_group: std.SecureMap<str, u64> = std.SecureMap.with_capacity(keys.len())?
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if key_to_group.get_cloned_str(k) is .Some(g_idx) {
+            groups[g_idx].indices.push(i)
+        } else {
+            let g_idx = groups.len()
+            key_to_group.insert(k.clone(), g_idx)
+            groups.push(DedupeGroup {
+                key: k.clone()
+                first_index: i
+                indices: [i]
+            })
+        }
+    }
+    groups
+}
+
+/// Pure deterministic dedupe using a fixed SipKey (usable when Random is not needed).
+pub fn dedupe_keys_deterministic(keys: [str]) -> Vec<DedupeGroup> {
+    let groups: Vec<DedupeGroup> = []
+    let key_to_group: std.SecureMap<str, u64> = std.SecureMap.with_key(
+        std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    )
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if key_to_group.get_cloned_str(k) is .Some(g_idx) {
+            groups[g_idx].indices.push(i)
+        } else {
+            let g_idx = groups.len()
+            key_to_group.insert(k.clone(), g_idx)
+            groups.push(DedupeGroup {
+                key: k.clone()
+                first_index: i
+                indices: [i]
+            })
+        }
+    }
+    groups
+}
+
+/// Builds a canonical deduplication key for a generic `(tool, args_raw)` batch item.
+pub fn batch_item_key(tool: str, args_raw: str) -> str {
+    let combined = "${tool}\u{0000}${args_raw}"
+    blood_mcp_core.sha256_hex_str(combined)
+}

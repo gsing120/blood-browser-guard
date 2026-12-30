@@ -1,0 +1,103 @@
+/// Pure ordered multi-step funnel evaluator (`caps: []`).
+namespace blood_replay_core
+
+@derive(Eq, Show)
+pub struct SessionTrace {
+    pub session_id: str
+    pub url_path: str
+    pub events: Vec<ReplayEvent>
+}
+
+priv fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    let a: [u8] = s
+    let b: [u8] = prefix
+    if a.len() < b.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if a[i] != b[i] {
+            return .None
+        }
+        i += 1
+    }
+    let out: Vec<u8> = []
+    let j = b.len()
+    while j < a.len() {
+        out.push(a[j])
+        j += 1
+    }
+    .Some(bytes_to_str_lossy(out.view_of()))
+}
+
+priv fn event_matches_step(ev: ReplayEvent, step: str) -> bool {
+    if strip_prefix(step, "custom:") is .Some(name) {
+        return ev.k == "custom" && ev.name == name
+    }
+    if strip_prefix(step, "click:") is .Some(sel) {
+        return ev.k == "click" && ev.selector == sel
+    }
+    ev.k == "nav" && scrub_path(ev.path) == scrub_path(step)
+}
+
+priv fn step_is_path_matcher(step: str) -> bool {
+    strip_prefix(step, "custom:").is_none() && strip_prefix(step, "click:").is_none()
+}
+
+/// Evaluates ordered funnel conversion across `sessions`.
+/// Each step is either a page path (`/demo`), `custom:<name>`, or `click:<selector>`.
+pub fn evaluate_funnel(sessions: [SessionTrace], steps: [str]) -> FunnelReport {
+    let num_steps = steps.len()
+    let counts: Vec<u64> = []
+    let z: u64 = 0
+    while z < num_steps {
+        counts.push(0)
+        z += 1
+    }
+
+    let si: u64 = 0
+    while si < sessions.len() {
+        let sess = sessions[si]
+        let cur_step: u64 = 0
+        // Check if step 0 matches the initial landing page path
+        if cur_step < num_steps && step_is_path_matcher(steps[0]) {
+            if scrub_path(sess.url_path) == scrub_path(steps[0]) {
+                counts[0] += 1
+                cur_step = 1
+            }
+        }
+        let ei: u64 = 0
+        while ei < sess.events.len() && cur_step < num_steps {
+            if event_matches_step(sess.events[ei], steps[cur_step]) {
+                counts[cur_step] += 1
+                cur_step += 1
+            }
+            ei += 1
+        }
+        si += 1
+    }
+
+    let results: Vec<FunnelStepResult> = []
+    let start_count = if num_steps > 0 { counts[0] } else { 0 }
+    let idx: u64 = 0
+    while idx < num_steps {
+        let c = counts[idx]
+        let prev = if idx == 0 { c } else { counts[idx - 1] }
+        let conv_prev = if prev == 0 { 0.0 } else { (c.to_f64() * 100.0) / prev.to_f64() }
+        let conv_start = if start_count == 0 { 0.0 } else { (c.to_f64() * 100.0) / start_count.to_f64() }
+        let drop_off = if prev >= c { prev - c } else { 0 }
+        results.push(FunnelStepResult {
+            step: steps[idx].clone()
+            sessions: c
+            conversion_from_prev_pct: conv_prev
+            conversion_from_start_pct: conv_start
+            drop_off_count: drop_off
+        })
+        idx += 1
+    }
+
+    FunnelReport {
+        total_sessions_scanned: sessions.len()
+        steps: move results
+    }
+}

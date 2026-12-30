@@ -1,0 +1,20 @@
+/// `blood-mcp-guard` server binary and reusable Blood MCP framework runtime.
+///
+/// Declares the minimal explicit host capabilities required for stdio MCP transport,
+/// TTL/budget clocks, local cache/replay files, proxy env reading, HashDoS-safe maps,
+/// and optional `blood-browser` subprocess supervision. Direct `.Net` is intentionally omitted.
+Package {
+    name: "blood_mcp_guard"
+    version: "0.1.0"
+    entry: "blood_mcp_guard.main"
+    src: "src"
+    caps: [.Stdio, .Clock, .Fs, .Env, .Process, .Random]
+    deps: [
+        Dep { name: "blood_mcp_core", caps: [] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "mcp.client", source: .Blood }
+        Dep { name: "mcp.process", source: .Blood, caps: [.Clock, .Process] }
+    ]
+}

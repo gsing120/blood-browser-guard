@@ -1,0 +1,269 @@
+/// Comprehensive pure unit tests for `blood_replay_core` (`caps: []`).
+namespace blood_replay_core
+
+test "defaults enforce privacy and forever retention" {
+    assert default_mask_mode() == .Balanced
+    assert default_consent_state() == .Pending
+    assert default_codec() == .Zstd
+    assert default_retention().retention_days == 0
+}
+
+test "is_valid_id rejects traversal and accepts clean IDs" {
+    assert is_valid_id("s_9f8e7d6c5b4a")
+    assert is_valid_id("demo-proj_01")
+    assert !is_valid_id("abc")
+    assert !is_valid_id("../etc/passwd")
+    assert !is_valid_id("sess/1234")
+    assert !is_valid_id("sess\\1234")
+    assert !is_valid_id("sess 1234")
+    assert !is_valid_id("sess\01234")
+}
+
+@budget(max_heap_allocs: 0)
+fn check_id_zero_alloc(s: str) -> bool {
+    is_valid_id(s)
+}
+
+test "is_valid_id zero heap allocations budget" {
+    assert check_id_zero_alloc("s_budget_001")
+    assert !check_id_zero_alloc("../bad")
+}
+
+test "scrub_path strips queries, fragments, and traversal" {
+    assert scrub_path("/demo?token=secret123&email=a@b.com#section") == "/demo"
+    assert scrub_path("demo/pricing/../../etc/passwd") == "/demo/pricing/etc/passwd"
+    assert scrub_path("///demo///") == "/demo"
+    assert scrub_path("") == "/"
+}
+
+test "scrub_text masks PII in balanced, strict, and relaxed modes" {
+    let sample = "Contact alice@example.com or card 4111-2222-3333-4444 or SSN 123-45-6789 code 98765"
+    let bal = scrub_text(sample, .Balanced)
+    assert !std.text.contains(bal, "alice@example.com")
+    assert !std.text.contains(bal, "4111")
+    assert !std.text.contains(bal, "123-45-6789")
+    assert !std.text.contains(bal, "98765")
+    assert std.text.contains(bal, "[masked-email]")
+    assert std.text.contains(bal, "****-****-****")
+    assert std.text.contains(bal, "***-**-****")
+
+    let strict = scrub_text("Hello World 123", .Strict)
+    assert strict == "*** *** ***"
+
+    let relaxed = scrub_text("Hello World", .Relaxed)
+    assert relaxed == "Hello World"
+}
+
+test "validate_and_scrub enforces consent, strips scripts/handlers, masks inputs" {
+    let pending = BatchEnvelope {
+        project: "demo"
+        session_id: "s_consent_01"
+        consent: "pending"
+        events: []
+    }
+    let pending_rejected = try {
+        let _ = validate_and_scrub(pending)?
+        false
+    } catch {
+        PrivacyError.ConsentNotGranted => true
+        PrivacyError.InvalidSessionId | PrivacyError.InvalidProjectId | PrivacyError.UnsupportedProtocolVersion | PrivacyError.TooManyEvents => false
+    }
+    assert pending_rejected
+
+    let script_node = VNode {
+        id: 2
+        tag: "script"
+        x: "alert(1)"
+    }
+    let input_node = VNode {
+        id: 3
+        tag: "input"
+        a: [
+            AttrPair { k: "type", v: "password" }
+            AttrPair { k: "value", v: "SuperSecret99!" }
+            AttrPair { k: "onclick", v: "evil()" }
+        ]
+    }
+    let link_node = VNode {
+        id: 4
+        tag: "a"
+        a: [
+            AttrPair { k: "href", v: "javascript:alert(2)" }
+            AttrPair { k: "class", v: "btn" }
+        ]
+        x: "Email bob@test.org"
+    }
+    let root = VNode {
+        id: 1
+        tag: "div"
+        c: [move script_node, move input_node, move link_node]
+    }
+    let snap_ev = ReplayEvent { t: 0, k: "snap", root: .Some(move root) }
+    let in_ev = ReplayEvent { t: 50, k: "input", target_id: 3, input_type: "password", len_bucket: "long", masked: false }
+    let nav_ev = ReplayEvent { t: 90, k: "nav", path: "/checkout?api_key=sk_live_1234", title: "Pay bob@test.org" }
+
+    let batch = BatchEnvelope {
+        project: "demo"
+        session_id: "s_scrub_001"
+        url_path: "/demo?secret=abc#top"
+        consent: "granted"
+        mask_mode: "balanced"
+        events: [move snap_ev, move in_ev, move nav_ev]
+    }
+    let clean = validate_and_scrub(batch)?
+    assert clean.url_path == "/demo"
+    assert clean.events.len() == 3
+
+    // Script stripped, input value masked, onclick stripped, javascript: href stripped, email masked
+    let snap_root = match clean.events[0].root {
+        .Some(r) => r
+        .None => {
+            assert false
+            VNode { id: 0, tag: "div" }
+        }
+    }
+    assert snap_root.c.len() == 2
+    assert snap_root.c[0].tag == "input"
+    assert snap_root.c[0].a.len() == 2 // onclick stripped; type + masked value kept
+    assert snap_root.c[0].a[1].v == "***"
+    assert snap_root.c[1].tag == "a"
+    assert snap_root.c[1].a.len() == 1 // javascript: href stripped
+    assert !std.text.contains(snap_root.c[1].x, "bob@test.org")
+
+    // Input event unconditionally masked
+    assert clean.events[1].masked
+    assert clean.events[1].len_bucket == "masked"
+
+    // Nav query stripped and title scrubbed
+    assert clean.events[2].path == "/checkout"
+    assert !std.text.contains(clean.events[2].title, "bob@test.org")
+}
+
+test "BSR1 codec round-trips zstd, gzip, none and handles truncation and corruption" {
+    let payload1 = std.bytes.of_str("{\"k\":\"snap\",\"tag\":\"div\",\"text\":\"synthetic replay frame one synthetic replay frame one\"}")
+    let payload2 = std.bytes.of_str("{\"k\":\"click\",\"x\":120,\"y\":240,\"selector\":\"button#broken-cta\"}")
+
+    let codecs: Vec<StorageCodec> = [.Zstd, .Gzip, .None]
+    assert codecs.len() == 3
+    let ci: u64 = 0
+    while ci < codecs.len() {
+        let f1 = encode_frame(payload1.view_of(), codecs[ci])?
+        let f2 = encode_frame(payload2.view_of(), codecs[ci])?
+        let stream: Vec<u8> = []
+        let i: u64 = 0
+        while i < f1.len() { stream.push(f1[i]); i += 1 }
+        let j: u64 = 0
+        while j < f2.len() { stream.push(f2[j]); j += 1 }
+
+        let dec = decode_frames(stream.view_of())
+        assert dec.frames.len() == 2
+        assert dec.truncated_tail_bytes == 0
+        assert dec.corrupt_frames == 0
+        assert dec.frames[0] == payload1
+        assert dec.frames[1] == payload2
+
+        // Simulate crash-truncated second frame: first frame still recovers cleanly!
+        let trunc: Vec<u8> = []
+        let k: u64 = 0
+        while k < f1.len() + 10 {
+            trunc.push(stream[k])
+            k += 1
+        }
+        let dec_trunc = decode_frames(trunc.view_of())
+        assert dec_trunc.frames.len() == 1
+        assert dec_trunc.truncated_tail_bytes == 10
+        assert dec_trunc.corrupt_frames == 0
+        assert dec_trunc.frames[0] == payload1
+
+        // Corrupt a byte in frame 1 checksum -> detected as corrupt
+        let bad: Vec<u8> = []
+        let m: u64 = 0
+        while m < f1.len() { bad.push(f1[m]); m += 1 }
+        bad[16] = bad[16] ^ 0xFF
+        let dec_bad = decode_frames(bad.view_of())
+        assert dec_bad.frames.len() == 0
+        assert dec_bad.corrupt_frames == 1
+
+        ci += 1
+    }
+}
+
+test "detect_frustration identifies burst-deduplicated rage clicks and dead clicks" {
+    let evs: Vec<ReplayEvent> = [
+        // 4 rapid clicks on broken button with zero subsequent mutation -> 1 rage click (count 4) + dead clicks
+        ReplayEvent { t: 100, k: "click", x: 300, y: 400, nx: 2500, ny: 1800, target_id: 14, tag: "button", selector: "button#broken-cta", interactive: true }
+        ReplayEvent { t: 250, k: "click", x: 302, y: 401, nx: 2510, ny: 1805, target_id: 14, tag: "button", selector: "button#broken-cta", interactive: true }
+        ReplayEvent { t: 420, k: "click", x: 299, y: 398, nx: 2495, ny: 1795, target_id: 14, tag: "button", selector: "button#broken-cta", interactive: true }
+        ReplayEvent { t: 600, k: "click", x: 301, y: 400, nx: 2505, ny: 1800, target_id: 14, tag: "button", selector: "button#broken-cta", interactive: true }
+        // Later working click followed immediately by a DOM mutation -> NOT dead, NOT rage
+        ReplayEvent { t: 3000, k: "click", x: 500, y: 200, nx: 4000, ny: 900, target_id: 20, tag: "button", selector: "button#pricing-toggle", interactive: true }
+        ReplayEvent { t: 3080, k: "mut", txt: [MutText { id: 21, v: "Annual" }] }
+    ]
+
+    let fr = detect_frustration(evs.view_of(), default_frustration_config(), "s_fr_01", "/demo")
+    let rage_n: u64 = 0
+    let dead_n: u64 = 0
+    let rage_clicks_in_burst: u32 = 0
+    let i: u64 = 0
+    while i < fr.len() {
+        if fr[i].kind == .RageClick {
+            rage_n += 1
+            rage_clicks_in_burst = fr[i].click_count
+        } else {
+            dead_n += 1
+        }
+        i += 1
+    }
+    assert rage_n == 1
+    assert rage_clicks_in_burst == 4
+    assert dead_n == 4 // the 4 broken clicks had no response; the 5th working click had mut at +80ms
+}
+
+test "heatmaps and funnel evaluator produce deterministic analytics" {
+    let clicks: Vec<ClickRecord> = [
+        ClickRecord { nx: 5000, ny: 5000, selector: "button#cta", is_rage: false, is_dead: false }
+        ClickRecord { nx: 5010, ny: 5005, selector: "button#cta", is_rage: true, is_dead: true }
+        ClickRecord { nx: 1000, ny: 1000, selector: "a#nav", is_rage: false, is_dead: false }
+    ]
+    let hm = aggregate_clicks("/demo?foo=bar", 64, clicks.view_of(), 2, 1280, 2400)
+    assert hm.path == "/demo"
+    assert hm.total_clicks == 3
+    assert hm.total_rage == 1
+    assert hm.total_dead == 1
+    assert hm.hotspots.len() == 2
+    assert hm.hotspots[0].selector == "button#cta"
+    assert hm.hotspots[0].clicks == 2
+
+    let depths: Vec<u32> = [30, 60, 80, 100]
+    let shm = aggregate_scroll("/demo", depths.view_of())
+    assert shm.sessions_counted == 4
+    assert shm.p25_reach_pct == 100.0
+    assert shm.p50_reach_pct == 75.0
+    assert shm.p75_reach_pct == 50.0
+    assert shm.p100_reach_pct == 25.0
+
+    let traces: Vec<SessionTrace> = [
+        SessionTrace {
+            session_id: "s_1"
+            url_path: "/demo"
+            events: [
+                ReplayEvent { t: 100, k: "custom", name: "view_pricing" }
+                ReplayEvent { t: 200, k: "custom", name: "click_cta" }
+            ]
+        }
+        SessionTrace {
+            session_id: "s_2"
+            url_path: "/demo"
+            events: [
+                ReplayEvent { t: 150, k: "custom", name: "view_pricing" }
+            ]
+        }
+    ]
+    let steps: Vec<str> = ["/demo", "custom:view_pricing", "custom:click_cta"]
+    let rep = evaluate_funnel(traces.view_of(), steps.view_of())
+    assert rep.steps.len() == 3
+    assert rep.steps[0].sessions == 2
+    assert rep.steps[1].sessions == 2
+    assert rep.steps[2].sessions == 1
+    assert rep.steps[2].conversion_from_start_pct == 50.0
+}

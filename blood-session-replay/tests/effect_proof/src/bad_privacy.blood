@@ -1,0 +1,14 @@
+/// Negative compile-fail proof: a `caps: []` package attempting to access host `std.sys.Fs`
+/// MUST be rejected by the Blood compiler for missing capability `.Fs`.
+namespace blood_replay_effect_proof
+
+pub fn bad_scrubber_reads_host_file() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("/etc/hosts")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let _ = try { bad_scrubber_reads_host_file()? } catch { std.sys.IoError { .. } => false }
+        0
+    }
+}

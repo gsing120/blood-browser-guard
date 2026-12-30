@@ -1,0 +1,854 @@
+/// Reusable Blood MCP framework (`GuardServer`) over `mcp.Session`.
+///
+/// Features:
+/// - Dual-era protocol: `2026-07-28` stateless `server/discover` + legacy `2024-11-05`/`2025-11-25` `initialize`.
+/// - Upgraded-MCP extensions (`blood.mcp.guard/v1`) with graceful fallback for plain MCP clients.
+/// - Pre-run capability ceiling (`--allow-effects pure|clock|fs|process`).
+/// - Per-tool `ToolBudget` enforcement (input bytes, output bytes, wall-clock ms).
+/// - Hash-chained `ProvenanceReceipt` per call (optional HMAC-SHA256 via `std.Redacted<str>`).
+/// - Deterministic `--record` / `--replay` JSONL session tapes.
+/// - Content-addressed HashDoS-safe cache, canonical deduplication, and `notifications/progress`.
+namespace blood_mcp_guard
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Copy, Eq, Show)
+pub enum ServerPreset {
+    Bench
+    BrowserGuard
+    All
+}
+
+pub fn parse_preset(s: str) -> Option<ServerPreset> {
+    let lower = std.text.ascii_lower_str(s.trim())
+    match lower {
+        "bench" | "generic" => .Some(.Bench)
+        "browser-guard" | "browser" => .Some(.BrowserGuard)
+        "all" => .Some(.All)
+        _ => .None
+    }
+}
+
+pub struct ServerConfig {
+    pub name: str = "blood-mcp-guard"
+    pub version: str = VERSION
+    pub preset: ServerPreset = .All
+    pub allow_effects: blood_mcp_core.ToolEffect = .Process
+    pub max_message_bytes: u64 = mcp.DEFAULT_MAX_MESSAGE_BYTES
+    pub max_in_flight: u64 = mcp.DEFAULT_MAX_IN_FLIGHT
+    pub max_outbound_messages: u64 = 256
+    pub max_outbound_bytes: u64 = 16_777_216
+    pub cache_max_entries: u64 = 256
+    pub cache_ttl_ms: u64 = 300_000
+    pub cache_dir: Option<str> = .None
+    pub record_path: Option<str> = .None
+    pub replay_path: Option<str> = .None
+    pub upstream_mcp_cmd: Vec<str> = []
+    pub signing_key: Option<std.Redacted<str>> = .None
+    pub emit_receipts: bool = true
+    pub deterministic: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ReceiptMetaEnvelope {
+    @std.Json(rename: "io.blood-mcp-guard/receipt")
+    pub receipt: blood_mcp_core.ProvenanceReceipt
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CapabilitiesReply {
+    pub server: str
+    pub version: str
+    pub allow_effects: str
+    pub emit_receipts: bool
+    pub tools: Vec<blood_mcp_core.ToolDescriptor>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct BloodBatchParams {
+    pub calls: Vec<blood_mcp_core.BatchItem>
+    pub dedupe: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+priv struct BloodReceiptVerifyParams {
+    pub receipts: Vec<blood_mcp_core.ProvenanceReceipt>
+    @std.Json(omit_empty: true)
+    pub signing_key: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct ReplayReply {
+    pub replay_mode: bool
+    pub total_entries: u64
+    pub cursor: u64
+    pub recorded_entries: u64
+}
+
+pub struct GuardServer {
+    pub config: ServerConfig
+    pub descriptors: Vec<blood_mcp_core.ToolDescriptor>
+    pub cache: ContentCache
+    pub replay: ReplayState
+    pub upstream: UpstreamMcpProxy
+    pub receipt_seq: u64 = 0
+    pub last_receipt_hash: str = blood_mcp_core.GENESIS_HASH
+    pub receipts: Vec<blood_mcp_core.ProvenanceReceipt> = []
+}
+
+priv fn make_tool<T: std.JsonSchema>(desc: blood_mcp_core.ToolDescriptor) -> mcp.Tool fails { mcp.Error } {
+    let schema = blood_mcp_core.schema_for<T>()?
+    let meta = blood_mcp_core.tool_meta(desc.clone())?
+    let ann = mcp.Tool.Annotations {
+        read_only_hint: .Some(desc.read_only)
+        destructive_hint: .Some(!desc.read_only)
+        idempotent_hint: .Some(desc.read_only)
+        open_world_hint: .Some(desc.effect == .Process)
+    }
+    mcp.Tool.new(desc.name.clone(), desc.description.clone(), move schema)
+        .with_annotations(move ann)
+        .with_meta(move meta)
+}
+
+pub fn build_descriptors(preset: ServerPreset) -> Vec<blood_mcp_core.ToolDescriptor> {
+    let ds: Vec<blood_mcp_core.ToolDescriptor> = []
+
+    // Generic 6-tool benchmark & utility surface (included in Bench and All; also guard_check + receipt_verify + batch_call in BrowserGuard).
+    let include_bench = preset == .Bench || preset == .All
+    let include_browser = preset == .BrowserGuard || preset == .All
+
+    if include_bench {
+        ds.push(blood_mcp_core.ToolDescriptor {
+            name: "noop"
+            description: "Pure protocol-floor no-op tool (caps: [], needs {})."
+            effect: .Pure
+            budget: blood_mcp_core.ToolBudget { max_wall_ms: 1_000, max_input_bytes: 4_096, max_output_bytes: 4_096, max_heap_allocs: 16 }
+        })
+        ds.push(blood_mcp_core.ToolDescriptor {
+            name: "echo"
+            description: "Pure small-payload echo tool (caps: [], needs {})."
+            effect: .Pure
+            budget: blood_mcp_core.ToolBudget { max_wall_ms: 1_000, max_input_bytes: 65_536, max_output_bytes: 131_072, max_heap_allocs: 64 }
+        })
+        ds.push(blood_mcp_core.ToolDescriptor {
+            name: "echo_large"
+            description: "Pure 1 MiB payload echo with zero-copy std.json.Cursor fast path."
+            effect: .Pure
+            budget: blood_mcp_core.ToolBudget { max_wall_ms: 5_000, max_input_bytes: 4_194_304, max_output_bytes: 4_194_304, max_heap_allocs: 0 }
+        })
+        ds.push(blood_mcp_core.ToolDescriptor {
+            name: "hash_sha256"
+            description: "Pure SHA-256 digest with zero-copy std.json.Cursor fast path."
+            effect: .Pure
+            budget: blood_mcp_core.ToolBudget { max_wall_ms: 5_000, max_input_bytes: 4_194_304, max_output_bytes: 4_096, max_heap_allocs: 32 }
+        })
+    }
+
+    ds.push(blood_mcp_core.ToolDescriptor {
+        name: "guard_check"
+        description: "Pure default-deny URL/SSRF/secret/JS/header/flag safety gate (caps: [])."
+        effect: .Pure
+        budget: blood_mcp_core.ToolBudget { max_wall_ms: 1_000, max_input_bytes: 262_144, max_output_bytes: 262_144, max_heap_allocs: 0 }
+    })
+
+    ds.push(blood_mcp_core.ToolDescriptor {
+        name: "batch_call"
+        description: "Pipelined & deduplicated batch tool runner with progress streaming."
+        effect: .Pure
+        budget: blood_mcp_core.ToolBudget { max_wall_ms: 15_000, max_input_bytes: 2_097_152, max_output_bytes: 4_194_304, max_heap_allocs: 0 }
+    })
+
+    ds.push(blood_mcp_core.ToolDescriptor {
+        name: "receipt_verify"
+        description: "Pure offline hash-chain and optional HMAC-SHA256 provenance receipt verifier."
+        effect: .Pure
+        budget: blood_mcp_core.ToolBudget { max_wall_ms: 2_000, max_input_bytes: 2_097_152, max_output_bytes: 65_536, max_heap_allocs: 0 }
+    })
+
+    if include_browser {
+        ds.push(blood_mcp_core.ToolDescriptor {
+            name: "browser_fetch"
+            description: "Guarded, cached, proxy-safe Blood Browser render (public pages only)."
+            effect: .Process
+            budget: blood_mcp_core.ToolBudget { max_wall_ms: 60_000, max_input_bytes: 65_536, max_output_bytes: 4_194_304, max_heap_allocs: 0 }
+        })
+        ds.push(blood_mcp_core.ToolDescriptor {
+            name: "browser_batch"
+            description: "Guarded, deduplicated multi-URL Blood Browser batch fetch with progress."
+            effect: .Process
+            budget: blood_mcp_core.ToolBudget { max_wall_ms: 120_000, max_input_bytes: 131_072, max_output_bytes: 8_388_608, max_heap_allocs: 0 }
+        })
+        ds.push(blood_mcp_core.ToolDescriptor {
+            name: "browser_mcp_call"
+            description: "Serialized, preflight-gated proxy to upstream blood-browser mcp."
+            effect: .Process
+            budget: blood_mcp_core.ToolBudget { max_wall_ms: 30_000, max_input_bytes: 131_072, max_output_bytes: 4_194_304, max_heap_allocs: 0 }
+            read_only: false
+        })
+    }
+
+    ds
+}
+
+pub fn build_catalog(descriptors: [blood_mcp_core.ToolDescriptor]) -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for i in 0..descriptors.len() {
+        let d = descriptors[i]
+        let t = match d.name {
+            "noop" => make_tool<blood_mcp_core.NoopArgs>(d)?
+            "echo" => make_tool<blood_mcp_core.EchoArgs>(d)?
+            "echo_large" => make_tool<blood_mcp_core.EchoLargeArgs>(d)?
+            "hash_sha256" => make_tool<blood_mcp_core.HashSha256Args>(d)?
+            "guard_check" => make_tool<blood_mcp_core.GuardCheckArgs>(d)?
+            "batch_call" => make_tool<blood_mcp_core.BatchCallArgs>(d)?
+            "receipt_verify" => make_tool<blood_mcp_core.ReceiptVerifyArgs>(d)?
+            "browser_fetch" => make_tool<blood_mcp_core.BrowserFetchArgs>(d)?
+            "browser_batch" => make_tool<blood_mcp_core.BrowserBatchArgs>(d)?
+            "browser_mcp_call" => make_tool<blood_mcp_core.BrowserMcpCallArgs>(d)?
+            _ => make_tool<blood_mcp_core.NoopArgs>(d)?
+        }
+        tools.push(move t)
+    }
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+pub fn build_session_config(cfg: ServerConfig) -> mcp.Session.Config fails { mcp.Error } {
+    let sc = mcp.Session.Config.new(cfg.name.clone(), cfg.version.clone())
+    sc.max_message_bytes = cfg.max_message_bytes
+    sc.max_in_flight = cfg.max_in_flight
+    sc.max_outbound_messages = cfg.max_outbound_messages
+    sc.max_outbound_bytes = cfg.max_outbound_bytes
+    sc.cache = mcp.CachePolicy {
+        ttl: .Some(std.time.millis(60_000))
+        scope: .Private
+    }
+    sc.unhandled_requests = .Forward
+    let ext_raw = "{\"blood.mcp.guard/v1\":{\"declaredEffects\":true,\"budgets\":true,\"deterministicReplay\":true,\"provenanceReceipts\":true,\"batch\":true,\"backpressure\":true,\"guardPolicy\":\"default-deny\"}}"
+    sc.extensions = .Some(mcp.JsonObject.parse(ext_raw)?)
+    sc
+}
+
+pub fn GuardServer.new(move config: ServerConfig) -> GuardServer needs { std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let descriptors = build_descriptors(config.preset)
+    let cache = if config.deterministic {
+        ContentCache.new_deterministic(config.cache_max_entries, config.cache_ttl_ms, config.cache_dir)
+    } else {
+        ContentCache.new(config.cache_max_entries, config.cache_ttl_ms, config.cache_dir)?
+    }
+    let replay = if config.replay_path is .Some(rp) {
+        ReplayState.from_tape_file(rp)?
+    } else if config.record_path is .Some(rec) {
+        ReplayState.for_record(rec)
+    } else {
+        ReplayState.disabled()
+    }
+    let upstream = UpstreamMcpProxy.new(config.upstream_mcp_cmd)
+    GuardServer {
+        config: move config
+        descriptors: move descriptors
+        cache: move cache
+        replay: move replay
+        upstream: move upstream
+    }
+}
+
+priv fn GuardServer.find_descriptor(s: GuardServer, name: str) -> Option<blood_mcp_core.ToolDescriptor> {
+    for i in 0..s.descriptors.len() {
+        if s.descriptors[i].name == name {
+            return .Some(s.descriptors[i].clone())
+        }
+    }
+    .None
+}
+
+priv struct DispatchOutcome {
+    pub text: str
+    pub is_error: bool
+    pub guard_score: u64
+    pub cache_hit: bool
+    pub replayed_timestamp_ns: Option<u64> = .None
+}
+
+priv fn GuardServer.dispatch_inner(
+    mut s: GuardServer,
+    tool: str,
+    args_raw: str,
+    call_id: Option<mcp.CallId>,
+    mut session: mcp.Session,
+    mut runner: mcp.stdio.Runner,
+) -> DispatchOutcome needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(desc) = s.find_descriptor(tool) else {
+        return DispatchOutcome {
+            text: "unknown tool '${tool}'"
+            is_error: true
+            guard_score: 0
+            cache_hit: false
+        }
+    }
+
+    // 1. Pre-run capability ceiling check.
+    if !blood_mcp_core.effect_allowed(desc.effect, s.config.allow_effects) {
+        return DispatchOutcome {
+            text: "capability_denied: tool '${tool}' requires effect '${blood_mcp_core.effect_name(desc.effect)}' which exceeds --allow-effects '${blood_mcp_core.effect_name(s.config.allow_effects)}'"
+            is_error: true
+            guard_score: 0
+            cache_hit: false
+        }
+    }
+
+    // 2. Input byte budget check.
+    if args_raw.len() > desc.budget.max_input_bytes {
+        return DispatchOutcome {
+            text: "budget_exceeded: input ${args_raw.len()} bytes exceeds max_input_bytes ${desc.budget.max_input_bytes} for '${tool}'"
+            is_error: true
+            guard_score: 0
+            cache_hit: false
+        }
+    }
+
+    // 3. Deterministic replay short-circuit (zero process/network I/O).
+    if s.replay.replay_mode {
+        match s.replay.next_replay(tool, args_raw) {
+            .Ok(entry) => {
+                return DispatchOutcome {
+                    text: entry.result_text
+                    is_error: entry.is_error
+                    guard_score: entry.guard_score
+                    cache_hit: entry.cache_hit
+                    replayed_timestamp_ns: .Some(entry.timestamp_ns)
+                }
+            }
+            .Err(msg) => {
+                return DispatchOutcome {
+                    text: "replay_error: ${msg}"
+                    is_error: true
+                    guard_score: 0
+                    cache_hit: false
+                }
+            }
+        }
+    }
+
+    let t_start = std.sys.Clock.now()
+
+    let outcome = match tool {
+        "noop" => {
+            let r: Result<str, str> = try { .Ok(blood_mcp_core.handle_noop(args_raw)?) } catch { _ => .Err("invalid arguments for noop") }
+            match r {
+                .Ok(txt) => DispatchOutcome { text: txt, is_error: false, guard_score: 100, cache_hit: false }
+                .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+            }
+        }
+        "echo" => {
+            let r: Result<str, str> = try { .Ok(blood_mcp_core.handle_echo(args_raw)?) } catch { _ => .Err("invalid arguments for echo") }
+            match r {
+                .Ok(txt) => DispatchOutcome { text: txt, is_error: false, guard_score: 100, cache_hit: false }
+                .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+            }
+        }
+        "echo_large" => {
+            let r: Result<str, str> = try { .Ok(blood_mcp_core.handle_echo_large(args_raw)?) } catch { _ => .Err("invalid arguments for echo_large") }
+            match r {
+                .Ok(txt) => DispatchOutcome { text: txt, is_error: false, guard_score: 100, cache_hit: false }
+                .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+            }
+        }
+        "hash_sha256" => {
+            let r: Result<str, str> = try { .Ok(blood_mcp_core.handle_hash_sha256(args_raw)?) } catch { _ => .Err("invalid arguments for hash_sha256") }
+            match r {
+                .Ok(txt) => DispatchOutcome { text: txt, is_error: false, guard_score: 100, cache_hit: false }
+                .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+            }
+        }
+        "guard_check" => {
+            let r: Result<(str, u64), str> = try { .Ok(blood_mcp_core.handle_guard_check(args_raw)?) } catch { _ => .Err("invalid arguments for guard_check") }
+            match r {
+                .Ok(pair) => DispatchOutcome { text: pair.0, is_error: false, guard_score: pair.1, cache_hit: false }
+                .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+            }
+        }
+        "receipt_verify" => {
+            let r: Result<str, str> = try { .Ok(blood_mcp_core.handle_receipt_verify(args_raw)?) } catch { _ => .Err("invalid arguments for receipt_verify") }
+            match r {
+                .Ok(txt) => DispatchOutcome { text: txt, is_error: false, guard_score: 100, cache_hit: false }
+                .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+            }
+        }
+        "batch_call" => s.run_batch_call(args_raw, call_id, mut session, mut runner)
+        "browser_fetch" => {
+            let parsed: Result<blood_mcp_core.BrowserFetchArgs, str> = try {
+                .Ok(std.json.decode<blood_mcp_core.BrowserFetchArgs>(args_raw)?)
+            } catch { _ => .Err("invalid arguments for browser_fetch") }
+            match parsed {
+                .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+                .Ok(bargs) => {
+                    match execute_browser_fetch(bargs, mut s.cache) {
+                        .Ok(triple) => DispatchOutcome {
+                            text: std.json.encode(triple.0)
+                            is_error: false
+                            guard_score: triple.1
+                            cache_hit: triple.2
+                        }
+                        .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+                    }
+                }
+            }
+        }
+        "browser_batch" => s.run_browser_batch(args_raw, call_id, mut session, mut runner)
+        "browser_mcp_call" => {
+            let parsed: Result<blood_mcp_core.BrowserMcpCallArgs, str> = try {
+                .Ok(std.json.decode<blood_mcp_core.BrowserMcpCallArgs>(args_raw)?)
+            } catch { _ => .Err("invalid arguments for browser_mcp_call") }
+            match parsed {
+                .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+                .Ok(margs) => {
+                    match s.upstream.call_tool(margs, mut s.cache) {
+                        .Ok(triple) => DispatchOutcome {
+                            text: triple.0
+                            is_error: false
+                            guard_score: triple.1
+                            cache_hit: triple.2
+                        }
+                        .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+                    }
+                }
+            }
+        }
+        _ => DispatchOutcome { text: "unimplemented tool '${tool}'", is_error: true, guard_score: 0, cache_hit: false }
+    }
+
+    // 4. Output byte budget check.
+    if !outcome.is_error && outcome.text.len() > desc.budget.max_output_bytes {
+        return DispatchOutcome {
+            text: "budget_exceeded: output ${outcome.text.len()} bytes exceeds max_output_bytes ${desc.budget.max_output_bytes} for '${tool}'"
+            is_error: true
+            guard_score: 0
+            cache_hit: false
+        }
+    }
+
+    // 5. Wall-clock budget check.
+    let elapsed_ms = (std.sys.Clock.now() - t_start) / 1_000_000
+    if !outcome.is_error && elapsed_ms > desc.budget.max_wall_ms {
+        return DispatchOutcome {
+            text: "budget_exceeded: wall time ${elapsed_ms}ms exceeds max_wall_ms ${desc.budget.max_wall_ms} for '${tool}'"
+            is_error: true
+            guard_score: 0
+            cache_hit: false
+        }
+    }
+
+    outcome
+}
+
+priv fn GuardServer.run_batch_call(
+    mut s: GuardServer,
+    args_raw: str,
+    call_id: Option<mcp.CallId>,
+    mut session: mcp.Session,
+    mut runner: mcp.stdio.Runner,
+) -> DispatchOutcome needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let parsed: Result<blood_mcp_core.BatchCallArgs, str> = try {
+        .Ok(std.json.decode<blood_mcp_core.BatchCallArgs>(args_raw)?)
+    } catch { _ => .Err("invalid arguments for batch_call") }
+    let bargs = match parsed {
+        .Ok(a) => a
+        .Err(e) => return DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+    }
+
+    let n = bargs.calls.len()
+    let keys: Vec<str> = []
+    let encoded_args: Vec<str> = []
+    for i in 0..n {
+        let a_str = std.json.encode(bargs.calls[i].arguments)
+        let k = if bargs.dedupe {
+            batch_item_key(bargs.calls[i].tool, a_str)
+        } else {
+            "${i}"
+        }
+        encoded_args.push(a_str)
+        keys.push(k)
+    }
+
+    let groups = dedupe_keys_deterministic(keys)
+    let results: Vec<BatchItemResult> = Vec.filled(n, BatchItemResult {
+        index: 0, tool: "", ok: false, deduped: false, cached: false, guard_score: 0, output: ""
+    })
+    let executed: u64 = 0
+    let deduped_count: u64 = 0
+    let failed: u64 = 0
+    let completed: u64 = 0
+
+    for g in 0..groups.len() {
+        let grp = groups[g]
+        let first_idx = grp.first_index
+        let item_tool = bargs.calls[first_idx].tool.clone()
+        let item_args = encoded_args[first_idx].clone()
+
+        let out = if item_tool == "batch_call" || item_tool == "browser_batch" {
+            DispatchOutcome { text: "nested batch_call is disallowed", is_error: true, guard_score: 0, cache_hit: false }
+        } else {
+            s.dispatch_inner(item_tool, item_args, .None, mut session, mut runner)
+        }
+        executed += 1
+
+        for j in 0..grp.indices.len() {
+            let idx = grp.indices[j]
+            let is_dup = j > 0
+            if is_dup { deduped_count += 1 }
+            if out.is_error { failed += 1 }
+            results[idx] = BatchItemResult {
+                index: idx
+                tool: item_tool.clone()
+                ok: !out.is_error
+                deduped: is_dup
+                cached: out.cache_hit || is_dup
+                guard_score: out.guard_score
+                output: out.text.clone()
+            }
+            completed += 1
+            if call_id is .Some(cid) {
+                if session.notify_progress(cid, mcp.Progress {
+                    progress: completed.to_f64()
+                    total: .Some(n.to_f64())
+                    message: .Some("completed ${item_tool} (${completed}/${n})")
+                }) {
+                    let _ = try { runner.flush(mut session)? } catch { mcp.stdio.Error { .. } => false }
+                }
+            }
+        }
+    }
+
+    let summary = BatchSummary {
+        total: n
+        executed: executed
+        deduped: deduped_count
+        failed: failed
+        results: move results
+    }
+    DispatchOutcome {
+        text: std.json.encode(summary)
+        is_error: false
+        guard_score: 100
+        cache_hit: false
+    }
+}
+
+priv fn GuardServer.run_browser_batch(
+    mut s: GuardServer,
+    args_raw: str,
+    call_id: Option<mcp.CallId>,
+    mut session: mcp.Session,
+    mut runner: mcp.stdio.Runner,
+) -> DispatchOutcome needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let parsed: Result<blood_mcp_core.BrowserBatchArgs, str> = try {
+        .Ok(std.json.decode<blood_mcp_core.BrowserBatchArgs>(args_raw)?)
+    } catch { _ => .Err("invalid arguments for browser_batch") }
+    let bargs = match parsed {
+        .Ok(a) => a
+        .Err(e) => return DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+    }
+
+    let n = bargs.urls.len()
+    let keys: Vec<str> = []
+    for i in 0..n {
+        keys.push(blood_mcp_core.canonicalize_url(bargs.urls[i]))
+    }
+    let groups = dedupe_keys_deterministic(keys)
+    let results: Vec<BatchItemResult> = Vec.filled(n, BatchItemResult {
+        index: 0, tool: "browser_fetch", ok: false, deduped: false, cached: false, guard_score: 0, output: ""
+    })
+    let executed: u64 = 0
+    let deduped_count: u64 = 0
+    let failed: u64 = 0
+    let completed: u64 = 0
+
+    for g in 0..groups.len() {
+        let grp = groups[g]
+        let first_idx = grp.first_index
+        let fetch_args = blood_mcp_core.BrowserFetchArgs {
+            url: bargs.urls[first_idx].clone()
+            profile: bargs.profile.clone()
+            outputs: bargs.outputs.clone()
+            allow_private: bargs.allow_private
+            allow_unsafe: bargs.allow_unsafe
+            no_cache: bargs.no_cache
+        }
+        let out = match execute_browser_fetch(fetch_args, mut s.cache) {
+            .Ok(triple) => DispatchOutcome {
+                text: std.json.encode(triple.0)
+                is_error: false
+                guard_score: triple.1
+                cache_hit: triple.2
+            }
+            .Err(e) => DispatchOutcome { text: e, is_error: true, guard_score: 0, cache_hit: false }
+        }
+        executed += 1
+
+        for j in 0..grp.indices.len() {
+            let idx = grp.indices[j]
+            let is_dup = j > 0
+            if is_dup { deduped_count += 1 }
+            if out.is_error { failed += 1 }
+            results[idx] = BatchItemResult {
+                index: idx
+                tool: "browser_fetch"
+                ok: !out.is_error
+                deduped: is_dup
+                cached: out.cache_hit || is_dup
+                guard_score: out.guard_score
+                output: out.text.clone()
+            }
+            completed += 1
+            if call_id is .Some(cid) {
+                if session.notify_progress(cid, mcp.Progress {
+                    progress: completed.to_f64()
+                    total: .Some(n.to_f64())
+                    message: .Some("fetched ${grp.key} (${completed}/${n})")
+                }) {
+                    let _ = try { runner.flush(mut session)? } catch { mcp.stdio.Error { .. } => false }
+                }
+            }
+        }
+    }
+
+    let summary = BatchSummary {
+        total: n
+        executed: executed
+        deduped: deduped_count
+        failed: failed
+        results: move results
+    }
+    DispatchOutcome {
+        text: std.json.encode(summary)
+        is_error: false
+        guard_score: 100
+        cache_hit: false
+    }
+}
+
+/// Handles an inbound `mcp.Event` and replies on `session`.
+pub fn GuardServer.handle_event(
+    mut s: GuardServer,
+    mut session: mcp.Session,
+    mut runner: mcp.stdio.Runner,
+    event: mcp.Event,
+) needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match event {
+        .CallTool { call } => {
+            let out = s.dispatch_inner(call.name, call.arguments_raw, .Some(call.id), mut session, mut runner)
+            let res = if out.is_error {
+                mcp.Tool.Result.error(out.text.clone())
+            } else {
+                mcp.Tool.Result.text(out.text.clone())
+            }
+
+            let receipt_hash = blood_mcp_core.GENESIS_HASH.clone()
+            let now_ns = if out.replayed_timestamp_ns is .Some(ts) { ts } else { std.sys.Clock.now() }
+            s.receipt_seq += 1
+
+            if s.config.emit_receipts {
+                let effect: blood_mcp_core.ToolEffect = if s.find_descriptor(call.name) is .Some(d) { d.effect } else { .Pure }
+                let args_bs: [u8] = call.arguments_raw
+                let res_bs: [u8] = out.text
+                let key_opt: Option<std.Redacted<str>> = if s.config.signing_key is .Some(k) {
+                    .Some(std.Redacted.new(k.expose().to_owned()))
+                } else {
+                    .None
+                }
+                let receipt = blood_mcp_core.build_receipt(
+                    s.receipt_seq,
+                    s.last_receipt_hash,
+                    call.name,
+                    args_bs,
+                    res_bs,
+                    effect,
+                    out.guard_score,
+                    out.cache_hit,
+                    now_ns,
+                    key_opt,
+                )
+                receipt_hash = receipt.receipt_sha256.clone()
+                s.last_receipt_hash = receipt.receipt_sha256.clone()
+                let meta_obj: Option<mcp.JsonObject> = try {
+                    .Some(mcp.JsonObject.from_typed(ReceiptMetaEnvelope { receipt: receipt.clone() })?)
+                } catch { mcp.Error { .. } => .None }
+                res.meta = meta_obj
+                s.receipts.push(move receipt)
+            }
+
+            if s.replay.record_path is .Some(_) {
+                let entry = blood_mcp_core.TapeEntry {
+                    seq: s.receipt_seq
+                    tool: call.name.clone()
+                    args_raw: call.arguments_raw.clone()
+                    timestamp_ns: now_ns
+                    result_text: out.text.clone()
+                    is_error: out.is_error
+                    guard_score: out.guard_score
+                    cache_hit: out.cache_hit
+                    receipt_sha256: receipt_hash
+                }
+                let _ = try { s.replay.record(entry)? } catch { std.sys.IoError { .. } => () }
+            }
+
+            let _ = session.reply_tool(call.id, move res)
+        }
+        .Request { request } => {
+            s.handle_extension_request(mut session, mut runner, request)
+        }
+        _ => ()
+    }
+}
+
+priv fn GuardServer.handle_extension_request(
+    mut s: GuardServer,
+    mut session: mcp.Session,
+    mut runner: mcp.stdio.Runner,
+    req: mcp.RawRequest,
+) needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match req.method {
+        "blood/capabilities" => {
+            let reply = CapabilitiesReply {
+                server: s.config.name.clone()
+                version: s.config.version.clone()
+                allow_effects: blood_mcp_core.effect_name(s.config.allow_effects)
+                emit_receipts: s.config.emit_receipts
+                tools: s.descriptors.clone()
+            }
+            let obj_res: Result<mcp.JsonObject, str> = try { .Ok(mcp.JsonObject.from_typed(reply)?) } catch { _ => .Err("encode failed") }
+            match obj_res {
+                .Ok(o) => { let _ = session.reply_raw(req.id, move o) }
+                .Err(e) => { let _ = session.reply_error(req.id, jsonrpc.RpcError { code: -32603, message: e }) }
+            }
+        }
+        "blood/batch" => {
+            let raw = if req.params is .Some(p) { p.as_str().to_owned() } else { "{\"calls\":[]}" }
+            let norm_res: Result<str, str> = try {
+                let bp = std.json.decode<BloodBatchParams>(raw)?
+                .Ok(std.json.encode(blood_mcp_core.BatchCallArgs { calls: move bp.calls, dedupe: bp.dedupe }))
+            } catch { _ => .Err("invalid params for blood/batch") }
+            match norm_res {
+                .Err(e) => { let _ = session.reply_error(req.id, jsonrpc.RpcError { code: -32602, message: e }) }
+                .Ok(norm_raw) => {
+                    let out = s.run_batch_call(norm_raw, .Some(req.id), mut session, mut runner)
+                    if out.is_error {
+                        let _ = session.reply_error(req.id, jsonrpc.RpcError { code: -32602, message: out.text })
+                    } else {
+                        let obj_res: Result<mcp.JsonObject, str> = try { .Ok(mcp.JsonObject.parse(out.text)?) } catch { _ => .Err("encode failed") }
+                        match obj_res {
+                            .Ok(o) => { let _ = session.reply_raw(req.id, move o) }
+                            .Err(e) => { let _ = session.reply_error(req.id, jsonrpc.RpcError { code: -32603, message: e }) }
+                        }
+                    }
+                }
+            }
+        }
+        "blood/replay" => {
+            let reply = ReplayReply {
+                replay_mode: s.replay.replay_mode
+                total_entries: s.replay.replay_entries.len()
+                cursor: s.replay.replay_cursor
+                recorded_entries: s.replay.recorded_lines.len()
+            }
+            let obj_res: Result<mcp.JsonObject, str> = try { .Ok(mcp.JsonObject.from_typed(reply)?) } catch { _ => .Err("encode failed") }
+            match obj_res {
+                .Ok(o) => { let _ = session.reply_raw(req.id, move o) }
+                .Err(e) => { let _ = session.reply_error(req.id, jsonrpc.RpcError { code: -32603, message: e }) }
+            }
+        }
+        "blood/receipt/verify" => {
+            let raw = if req.params is .Some(p) { p.as_str().to_owned() } else { "{\"receipts\":[]}" }
+            let res: Result<str, str> = try {
+                let bp = std.json.decode<BloodReceiptVerifyParams>(raw)?
+                let norm = std.json.encode(blood_mcp_core.ReceiptVerifyArgs {
+                    receipts: move bp.receipts
+                    signing_key: move bp.signing_key
+                })
+                .Ok(blood_mcp_core.handle_receipt_verify(norm)?)
+            } catch { _ => .Err("invalid receipts payload") }
+            match res {
+                .Ok(txt) => {
+                    let obj_res: Result<mcp.JsonObject, str> = try { .Ok(mcp.JsonObject.parse(txt)?) } catch { _ => .Err("encode failed") }
+                    match obj_res {
+                        .Ok(o) => { let _ = session.reply_raw(req.id, move o) }
+                        .Err(e) => { let _ = session.reply_error(req.id, jsonrpc.RpcError { code: -32603, message: e }) }
+                    }
+                }
+                .Err(e) => { let _ = session.reply_error(req.id, jsonrpc.RpcError { code: -32602, message: e }) }
+            }
+        }
+        _ => {
+            let _ = session.reply_error(req.id, jsonrpc.RpcError {
+                code: -32601
+                message: "Method not found: ${req.method}"
+            })
+        }
+    }
+}
+
+/// Runs the stdio MCP event loop until EOF or BrokenPipe, consuming `server` so any linear
+/// upstream child process is guaranteed to be closed before exit.
+pub fn run_stdio_server(move server: GuardServer) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let catalog_res: Result<mcp.Catalog, str> = try {
+        .Ok(build_catalog(server.descriptors)?)
+    } catch { _ => .Err("failed to build MCP catalog") }
+    let catalog = match catalog_res {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-mcp-guard: ${e}")
+            let GuardServer { upstream, .. } = move server
+            upstream.close()
+            return 2
+        }
+    }
+    let scfg_res: Result<mcp.Session.Config, str> = try {
+        .Ok(build_session_config(server.config)?)
+    } catch { _ => .Err("failed to build MCP session config") }
+    let scfg = match scfg_res {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-mcp-guard: ${e}")
+            let GuardServer { upstream, .. } = move server
+            upstream.close()
+            return 2
+        }
+    }
+    let session_res: Result<mcp.Session, str> = try {
+        .Ok(mcp.Session.new(move scfg, move catalog)?)
+    } catch { _ => .Err("failed to initialize MCP session") }
+    let session = match session_res {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-mcp-guard: ${e}")
+            let GuardServer { upstream, .. } = move server
+            upstream.close()
+            return 2
+        }
+    }
+
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let next_res: Result<Option<mcp.Event>, str> = try {
+            .Ok(runner.next(mut session)?)
+        } catch {
+            _ => .Err("stdio transport error")
+        }
+        match next_res {
+            .Ok(.Some(ev)) => {
+                server.handle_event(mut session, mut runner, ev)
+            }
+            .Ok(.None) => break
+            .Err(e) => {
+                std.sys.Stdio.eprintln("blood-mcp-guard: ${e}")
+                let GuardServer { upstream, .. } = move server
+                upstream.close()
+                return 1
+            }
+        }
+    }
+    let _ = try { runner.flush(mut session)? } catch { mcp.stdio.Error { .. } => false }
+    let GuardServer { upstream, .. } = move server
+    upstream.close()
+    0
+}

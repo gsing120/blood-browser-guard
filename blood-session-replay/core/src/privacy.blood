@@ -1,0 +1,744 @@
+/// Pure server-side defense-in-depth privacy scrubber & ID validator (`caps: []`).
+///
+/// Enforces:
+/// - Consent gating (`ConsentState.Granted` required)
+/// - Strict ASCII `[A-Za-z0-9_-]{4,64}` identifiers (zero path traversal)
+/// - URL query/fragment stripping (no `?token=`, `?api_key=`, `?email=`)
+/// - Disallowed tag/attribute stripping (`<script>`, `<iframe>`, `on*`, `srcdoc`, `javascript:`)
+/// - Mandatory input masking (`masked == true`, zero raw keystrokes/values)
+/// - Balanced / Strict / Relaxed PII text masking with Blood `ensures` postconditions.
+namespace blood_replay_core
+
+pub const MAX_VNODE_DEPTH: u64 = 32
+pub const MAX_EVENTS_PER_BATCH: u64 = 2000
+
+@derive(Copy, Eq, Show)
+pub enum PrivacyError {
+    ConsentNotGranted
+    InvalidSessionId
+    InvalidProjectId
+    UnsupportedProtocolVersion
+    TooManyEvents
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// Validates that `s` is strictly ASCII `[A-Za-z0-9_-]{4,64}` (zero heap allocations).
+pub fn is_valid_id(s: str) -> bool {
+    let bs: [u8] = s
+    let n = bs.len()
+    if n < 4 || n > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        let ok = is_ascii_alnum(b) || b == 95 || b == 45 // '_' or '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn contains_byte(s: str, target: u8) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_dotdot(s: str) -> bool {
+    let bs: [u8] = s
+    let n = bs.len()
+    for i in 0..n {
+        if i + 1 < n && bs[i] == 46 && bs[i + 1] == 46 {
+            return true
+        }
+    }
+    false
+}
+
+/// Strips query string (`?...`), fragment (`#...`), control chars, and `..` segments.
+pub fn scrub_path(path: str) -> str
+    ensures |out| !contains_byte(out, 63) && !contains_byte(out, 35) && !contains_dotdot(out)
+{
+    let bs: [u8] = path
+    let cut: u64 = bs.len()
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 63 || b == 35 { // '?' or '#'
+            cut = i
+            break
+        }
+        i += 1
+    }
+
+    let out: Vec<u8> = []
+    out.push(47) // leading '/'
+    let prev_slash = true
+    let j: u64 = 0
+    while j < cut && out.len() < 256 {
+        let b = bs[j]
+        if b == 92 { // '\' -> '/'
+            if !prev_slash {
+                out.push(47)
+                prev_slash = true
+            }
+            j += 1
+            continue
+        }
+        if b == 47 { // '/'
+            if !prev_slash {
+                out.push(47)
+                prev_slash = true
+            }
+            j += 1
+            continue
+        }
+        // Skip ASCII control chars and DEL
+        if b < 32 || b == 127 {
+            j += 1
+            continue
+        }
+        // Skip '..' sequences
+        if b == 46 && j + 1 < cut && bs[j + 1] == 46 {
+            j += 2
+            continue
+        }
+        // Skip non-ASCII bytes that could carry bidi overrides or zero-width chars in paths
+        if b >= 128 {
+            j += 1
+            continue
+        }
+        out.push(b)
+        prev_slash = false
+        j += 1
+    }
+
+    // Remove trailing slash except root "/"
+    let end = out.len()
+    while end > 1 && out[end - 1] == 47 {
+        end -= 1
+    }
+    let trimmed: Vec<u8> = []
+    let t: u64 = 0
+    while t < end {
+        trimmed.push(out[t])
+        t += 1
+    }
+    bytes_to_str_lossy(trimmed.view_of())
+}
+
+priv fn strip_bidi_and_controls(text: str) -> str {
+    let bs: [u8] = text
+    let n = bs.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        // Strip NUL and C0 control chars except \t \n \r
+        if b < 32 && b != 9 && b != 10 && b != 13 {
+            i += 1
+            continue
+        }
+        // Strip UTF-8 3-byte sequences for U+200B..U+200F, U+202A..U+202E, U+2066..U+2069, U+FEFF
+        if i + 2 < n {
+            let b1 = bs[i + 1]
+            let b2 = bs[i + 2]
+            let is_zw = b == 0xE2 && b1 == 0x80 && (b2 >= 0x8B && b2 <= 0x8F)
+            let is_bidi1 = b == 0xE2 && b1 == 0x80 && (b2 >= 0xAA && b2 <= 0xAE)
+            let is_bidi2 = b == 0xE2 && b1 == 0x81 && (b2 >= 0xA6 && b2 <= 0xA9)
+            let is_bom = b == 0xEF && b1 == 0xBB && b2 == 0xBF
+            if is_zw || is_bidi1 || is_bidi2 || is_bom {
+                i += 3
+                continue
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+priv fn mask_strict_bytes(bs: [u8]) -> str {
+    let out: Vec<u8> = []
+    let in_word = false
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if is_ascii_space(b) {
+            out.push(b)
+            in_word = false
+        } else if !in_word {
+            out.push(42) // '*'
+            out.push(42)
+            out.push(42)
+            in_word = true
+        }
+        i += 1
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+priv fn has_unmasked_alnum(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if is_ascii_alnum(b) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_token_email(bs: [u8], start: u64, end: u64) -> bool {
+    let at_pos: u64 = end
+    let i = start
+    while i < end {
+        if bs[i] == 64 { // '@'
+            at_pos = i
+            break
+        }
+        i += 1
+    }
+    if at_pos <= start || at_pos + 3 >= end {
+        return false
+    }
+    let j = at_pos + 1
+    while j < end {
+        if bs[j] == 46 && j > at_pos + 1 && j + 1 < end {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn is_token_ssn(bs: [u8], start: u64, end: u64) -> bool {
+    // Matches DDD-DD-DDDD (with optional trailing punctuation trimmed)
+    let e = end
+    while e > start && !is_ascii_digit(bs[e - 1]) {
+        e -= 1
+    }
+    let s = start
+    while s < e && !is_ascii_digit(bs[s]) {
+        s += 1
+    }
+    if e - s != 11 {
+        return false
+    }
+    is_ascii_digit(bs[s]) && is_ascii_digit(bs[s + 1]) && is_ascii_digit(bs[s + 2]) &&
+        bs[s + 3] == 45 &&
+        is_ascii_digit(bs[s + 4]) && is_ascii_digit(bs[s + 5]) &&
+        bs[s + 6] == 45 &&
+        is_ascii_digit(bs[s + 7]) && is_ascii_digit(bs[s + 8]) && is_ascii_digit(bs[s + 9]) && is_ascii_digit(bs[s + 10])
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len() {
+        out.push(bs[i])
+        i += 1
+    }
+}
+
+priv fn mask_balanced_bytes(bs: [u8]) -> str {
+    // Pass 1: mask any contiguous digit/space/hyphen span containing >= 13 digits (credit card / account numbers)
+    let n = bs.len()
+    let pass1: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        if is_ascii_digit(bs[i]) {
+            let j = i
+            let digits: u64 = 0
+            let last_digit = i
+            while j < n {
+                let c = bs[j]
+                if is_ascii_digit(c) {
+                    digits += 1
+                    last_digit = j
+                    j += 1
+                } else if c == 45 || c == 32 { // '-' or ' '
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if digits >= 13 {
+                push_str_bytes(mut pass1, "****-****-****")
+                i = last_digit + 1
+                continue
+            }
+        }
+        pass1.push(bs[i])
+        i += 1
+    }
+
+    // Pass 2: token-level email, SSN, and >=4 consecutive digits masking
+    let p1 = pass1.view_of()
+    let m = p1.len()
+    let out: Vec<u8> = []
+    let k: u64 = 0
+    while k < m {
+        if is_ascii_space(p1[k]) {
+            out.push(p1[k])
+            k += 1
+            continue
+        }
+        let start = k
+        while k < m && !is_ascii_space(p1[k]) {
+            k += 1
+        }
+        let end = k
+        if is_token_email(p1, start, end) {
+            push_str_bytes(mut out, "[masked-email]")
+        } else if is_token_ssn(p1, start, end) {
+            push_str_bytes(mut out, "***-**-****")
+        } else {
+            // Mask any run of >= 4 consecutive digits within the token
+            let t = start
+            while t < end {
+                if is_ascii_digit(p1[t]) {
+                    let d_start = t
+                    while t < end && is_ascii_digit(p1[t]) {
+                        t += 1
+                    }
+                    if t - d_start >= 4 {
+                        push_str_bytes(mut out, "****")
+                    } else {
+                        let q = d_start
+                        while q < t {
+                            out.push(p1[q])
+                            q += 1
+                        }
+                    }
+                } else {
+                    out.push(p1[t])
+                    t += 1
+                }
+            }
+        }
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+/// Masks DOM text according to `MaskMode`.
+pub fn scrub_text(text: str, mode: MaskMode) -> str
+    ensures |out| mode != .Strict || !has_unmasked_alnum(out)
+{
+    let clean = strip_bidi_and_controls(text)
+    let bs: [u8] = clean
+    match mode {
+        .Strict => mask_strict_bytes(bs)
+        .Balanced => mask_balanced_bytes(bs)
+        .Relaxed => clean
+    }
+}
+
+priv fn is_disallowed_tag(low_tag: str) -> bool {
+    match low_tag {
+        "script" | "noscript" | "iframe" | "object" | "embed" | "applet" | "base" => true
+        _ => false
+    }
+}
+
+priv fn is_sensitive_tag(low_tag: str) -> bool {
+    match low_tag {
+        "input" | "textarea" | "select" | "option" => true
+        _ => false
+    }
+}
+
+priv fn starts_with_ascii_ci(s: str, prefix_lower: str) -> bool {
+    let low = std.text.ascii_lower_str(s.trim())
+    let a: [u8] = low
+    let b: [u8] = prefix_lower
+    if a.len() < b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_unsafe_url(val: str) -> bool {
+    starts_with_ascii_ci(val, "javascript:") ||
+        starts_with_ascii_ci(val, "vbscript:") ||
+        starts_with_ascii_ci(val, "data:text/html")
+}
+
+priv fn is_disallowed_attr(low_key: str) -> bool {
+    if low_key == "srcdoc" {
+        return true
+    }
+    let bs: [u8] = low_key
+    if bs.len() >= 2 && bs[0] == 111 && bs[1] == 110 { // "on*"
+        return true
+    }
+    false
+}
+
+priv fn attr_forces_mask(attrs: Vec<AttrPair>) -> bool {
+    let i: u64 = 0
+    while i < attrs.len() {
+        let k = std.text.ascii_lower_str(attrs[i].k.trim())
+        let v = std.text.ascii_lower_str(attrs[i].v.trim())
+        if k == "data-bsr-mask" || k == "data-clarity-mask" {
+            return true
+        }
+        if k == "type" && (v == "password" || v == "email" || v == "tel" || v == "hidden") {
+            return true
+        }
+        if k == "autocomplete" && (v == "cc-number" || v == "cc-csc" || v == "current-password" || v == "new-password" || v == "email") {
+            return true
+        }
+        if k == "contenteditable" && (v == "" || v == "true" || v == "plaintext-only") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn scrub_attrs(attrs: Vec<AttrPair>, low_tag: str, mode: MaskMode, force_mask: bool) -> Vec<AttrPair> {
+    let out: Vec<AttrPair> = []
+    let sensitive = force_mask || is_sensitive_tag(low_tag)
+    let i: u64 = 0
+    while i < attrs.len() {
+        let k_low = std.text.ascii_lower_str(attrs[i].k.trim())
+        let v_raw = attrs[i].v.clone()
+        if k_low.is_empty() || is_disallowed_attr(k_low) {
+            i += 1
+            continue
+        }
+        if (k_low == "href" || k_low == "src" || k_low == "action" || k_low == "formaction") && is_unsafe_url(v_raw) {
+            i += 1
+            continue
+        }
+        if k_low == "value" && sensitive {
+            out.push(AttrPair { k: k_low, v: "***" })
+            i += 1
+            continue
+        }
+        let v_clean = if k_low == "placeholder" || k_low == "title" || k_low == "aria-label" || k_low == "alt" {
+            scrub_text(v_raw, mode)
+        } else if k_low == "value" {
+            "***"
+        } else {
+            strip_bidi_and_controls(v_raw)
+        }
+        out.push(AttrPair { k: k_low, v: v_clean })
+        i += 1
+    }
+    out
+}
+
+/// Recursively scrubs a virtual DOM node tree, stripping scripts/iframes/handlers and masking PII.
+pub fn scrub_vnode(node: VNode, mode: MaskMode, force_mask: bool, depth: u64) -> Option<VNode> {
+    if depth > MAX_VNODE_DEPTH {
+        return .None
+    }
+    let low_tag = std.text.ascii_lower_str(node.tag.trim())
+    if is_disallowed_tag(low_tag) {
+        return .None
+    }
+    let next_force = force_mask || is_sensitive_tag(low_tag) || attr_forces_mask(node.a)
+    let clean_attrs = scrub_attrs(node.a, low_tag, mode, next_force)
+    let text_mode: MaskMode = if next_force { .Strict } else { mode }
+    let clean_x = if node.x.is_empty() { "" } else { scrub_text(node.x, text_mode) }
+
+    let clean_children: Vec<VNode> = []
+    let i: u64 = 0
+    while i < node.c.len() {
+        if scrub_vnode(node.c[i].clone(), mode, next_force, depth + 1) is .Some(child) {
+            clean_children.push(move child)
+        }
+        i += 1
+    }
+
+    .Some(VNode {
+        id: node.id
+        tag: if low_tag == "#text" { "#text" } else { low_tag }
+        a: move clean_attrs
+        x: clean_x
+        c: move clean_children
+    })
+}
+
+priv fn sanitize_selector(sel: str) -> str {
+    let bs: [u8] = sel
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bs.len() && out.len() < 80 {
+        let b = bs[i]
+        let ok = is_ascii_alnum(b) || b == 35 || b == 46 || b == 45 || b == 95 || b == 58 || b == 62 || b == 32
+        if ok {
+            out.push(b)
+        }
+        i += 1
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+priv fn sanitize_custom_name(name: str) -> str {
+    let bs: [u8] = name
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bs.len() && out.len() < 64 {
+        let b = bs[i]
+        let ok = is_ascii_alnum(b) || b == 95 || b == 45 || b == 58
+        if ok {
+            out.push(b)
+        }
+        i += 1
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+priv fn normalize_len_bucket(bucket: str, input_type: str) -> str {
+    let it = std.text.ascii_lower_str(input_type.trim())
+    if it == "password" || it == "email" || it == "tel" || it == "hidden" {
+        return "masked"
+    }
+    match std.text.ascii_lower_str(bucket.trim()) {
+        "empty" => "empty"
+        "short" => "short"
+        "medium" => "medium"
+        "long" => "long"
+        _ => "masked"
+    }
+}
+
+/// Scrubs one replay event according to `mode`, unconditionally enforcing masked inputs and safe DOM.
+pub fn scrub_event(ev: ReplayEvent, mode: MaskMode) -> ReplayEvent {
+    let k = std.text.ascii_lower_str(ev.k.trim())
+    match k {
+        "snap" => {
+            let clean_root: Option<VNode> = if ev.root is .Some(r) {
+                scrub_vnode(r, mode, false, 0)
+            } else {
+                .None
+            }
+            ReplayEvent {
+                t: ev.t
+                k: "snap"
+                root: move clean_root
+                masked: true
+            }
+        }
+        "mut" => {
+            let clean_add: Vec<MutAdd> = []
+            let i: u64 = 0
+            while i < ev.add.len() {
+                if scrub_vnode(ev.add[i].node.clone(), mode, false, 0) is .Some(cn) {
+                    clean_add.push(MutAdd { p: ev.add[i].p, prev: ev.add[i].prev, node: move cn })
+                }
+                i += 1
+            }
+            let clean_attr: Vec<MutAttr> = []
+            let j: u64 = 0
+            while j < ev.attr.len() {
+                let ak = std.text.ascii_lower_str(ev.attr[j].k.trim())
+                let av = ev.attr[j].v.clone()
+                if !ak.is_empty() && !is_disallowed_attr(ak) && !((ak == "href" || ak == "src") && is_unsafe_url(av)) {
+                    let sv = if ak == "value" { "***" } else { scrub_text(av, mode) }
+                    clean_attr.push(MutAttr { id: ev.attr[j].id, k: ak, v: sv })
+                }
+                j += 1
+            }
+            let clean_txt: Vec<MutText> = []
+            let m: u64 = 0
+            while m < ev.txt.len() {
+                clean_txt.push(MutText { id: ev.txt[m].id, v: scrub_text(ev.txt[m].v, mode) })
+                m += 1
+            }
+            ReplayEvent {
+                t: ev.t
+                k: "mut"
+                add: move clean_add
+                rem: ev.rem.clone()
+                attr: move clean_attr
+                txt: move clean_txt
+                masked: true
+            }
+        }
+        "input" => {
+            let it = std.text.ascii_lower_str(ev.input_type.trim())
+            let safe_it = if it.is_empty() { "text" } else { sanitize_custom_name(it) }
+            ReplayEvent {
+                t: ev.t
+                k: "input"
+                target_id: ev.target_id
+                input_type: safe_it.clone()
+                len_bucket: normalize_len_bucket(ev.len_bucket, safe_it)
+                masked: true
+            }
+        }
+        "nav" => {
+            ReplayEvent {
+                t: ev.t
+                k: "nav"
+                path: scrub_path(ev.path)
+                title: scrub_text(ev.title, mode)
+                masked: true
+            }
+        }
+        "click" => {
+            ReplayEvent {
+                t: ev.t
+                k: "click"
+                x: ev.x
+                y: ev.y
+                nx: if ev.nx > 10000 { 10000 } else { ev.nx }
+                ny: if ev.ny > 10000 { 10000 } else { ev.ny }
+                page_y: ev.page_y
+                doc_h: ev.doc_h
+                target_id: ev.target_id
+                tag: sanitize_custom_name(std.text.ascii_lower_str(ev.tag))
+                selector: sanitize_selector(ev.selector)
+                interactive: ev.interactive
+                masked: true
+            }
+        }
+        "move" => {
+            ReplayEvent {
+                t: ev.t
+                k: "move"
+                x: ev.x
+                y: ev.y
+                nx: if ev.nx > 10000 { 10000 } else { ev.nx }
+                ny: if ev.ny > 10000 { 10000 } else { ev.ny }
+                masked: true
+            }
+        }
+        "scroll" => {
+            ReplayEvent {
+                t: ev.t
+                k: "scroll"
+                scroll_y: ev.scroll_y
+                depth_pct: if ev.depth_pct > 100 { 100 } else { ev.depth_pct }
+                doc_h: ev.doc_h
+                vp_h: ev.vp_h
+                masked: true
+            }
+        }
+        "resize" => {
+            ReplayEvent {
+                t: ev.t
+                k: "resize"
+                w: ev.w
+                h: ev.h
+                doc_h: ev.doc_h
+                masked: true
+            }
+        }
+        "custom" => {
+            ReplayEvent {
+                t: ev.t
+                k: "custom"
+                name: sanitize_custom_name(ev.name)
+                masked: true
+            }
+        }
+        _ => {
+            ReplayEvent {
+                t: ev.t
+                k: "custom"
+                name: "unknown_event"
+                masked: true
+            }
+        }
+    }
+}
+
+priv fn events_satisfy_privacy(events: Vec<ReplayEvent>) -> bool {
+    for ev in events {
+        if ev.k == "input" && !ev.masked {
+            return false
+        }
+        if ev.root is .Some(r) {
+            if r.tag == "script" || r.tag == "iframe" {
+                return false
+            }
+        }
+        for ma in ev.add {
+            if ma.node.tag == "script" || ma.node.tag == "iframe" {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Validates consent, identifiers, protocol version, and scrubs all DOM/text/input/URL fields.
+pub fn validate_and_scrub(batch: BatchEnvelope) -> BatchEnvelope fails { PrivacyError }
+    ensures |out| !contains_byte(out.url_path, 63) && !contains_byte(out.url_path, 35) && !contains_dotdot(out.url_path) && events_satisfy_privacy(out.events)
+{
+    if batch.v != PROTOCOL_VERSION {
+        fail PrivacyError.UnsupportedProtocolVersion
+    }
+    if !is_valid_id(batch.project) {
+        fail PrivacyError.InvalidProjectId
+    }
+    if !is_valid_id(batch.session_id) {
+        fail PrivacyError.InvalidSessionId
+    }
+    let consent = parse_consent(batch.consent)
+    if consent != .Some(.Granted) {
+        fail PrivacyError.ConsentNotGranted
+    }
+    if batch.events.len() > MAX_EVENTS_PER_BATCH {
+        fail PrivacyError.TooManyEvents
+    }
+    let mode = match parse_mask_mode(batch.mask_mode) {
+        .Some(m) => m
+        .None => default_mask_mode()
+    }
+    let scrubbed_events: Vec<ReplayEvent> = []
+    let i: u64 = 0
+    while i < batch.events.len() {
+        scrubbed_events.push(scrub_event(batch.events[i].clone(), mode))
+        i += 1
+    }
+    let safe_page_id = if is_valid_id(batch.page_id) { batch.page_id.clone() } else { "p_0000" }
+    BatchEnvelope {
+        v: PROTOCOL_VERSION
+        project: batch.project.clone()
+        session_id: batch.session_id.clone()
+        page_id: safe_page_id
+        seq: batch.seq
+        sent_at_ms: batch.sent_at_ms
+        url_path: scrub_path(batch.url_path)
+        viewport: batch.viewport
+        doc: batch.doc
+        consent: "granted"
+        mask_mode: mask_mode_name(mode)
+        synthetic: batch.synthetic
+        events: move scrubbed_events
+    }
+}

@@ -1,0 +1,227 @@
+/// Pure `BSR1` append-only compressed frame codec (`caps: []`).
+///
+/// Frame layout (24-byte header + N compressed bytes):
+///   0..4   Magic "BSR1" (0x42, 0x53, 0x52, 0x31)
+///   4      Format version: 1
+///   5      Codec ID: 0 = None, 1 = Zstd, 2 = Gzip
+///   6..8   Flags (u16 LE, reserved = 0)
+///   8..12  Uncompressed payload length (u32 LE, capped <= 8 MiB)
+///   12..16 Compressed payload length (u32 LE)
+///   16..24 Integrity tag: first 8 bytes of std.crypto.sha256(uncompressed_payload)
+///   24..   Compressed payload bytes
+namespace blood_replay_core
+
+pub const BSR_HEADER_LEN: u64 = 24
+pub const BSR_FORMAT_VERSION: u8 = 1
+pub const MAX_FRAME_UNCOMPRESSED: u64 = 8_388_608 // 8 MiB bomb cap
+
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    PayloadTooLarge
+    DecompressFailed
+    ChecksumMismatch
+    InvalidHeader
+}
+
+@derive(Eq, Show)
+pub struct DecodeStreamResult {
+    pub frames: Vec<Vec<u8>>
+    pub truncated_tail_bytes: u64
+    pub corrupt_frames: u64
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn read_u32_le(bs: [u8], off: u64) -> u32 {
+    let b0 = bs[off].to_u32()
+    let b1 = bs[off + 1].to_u32() << 8
+    let b2 = bs[off + 2].to_u32() << 16
+    let b3 = bs[off + 3].to_u32() << 24
+    b0 | b1 | b2 | b3
+}
+
+priv fn codec_to_id(c: StorageCodec) -> u8 {
+    match c {
+        .None => 0
+        .Zstd => 1
+        .Gzip => 2
+    }
+}
+
+priv fn id_to_codec(id: u8) -> Option<StorageCodec> {
+    match id {
+        0 => .Some(.None)
+        1 => .Some(.Zstd)
+        2 => .Some(.Gzip)
+        _ => .None
+    }
+}
+
+/// Encodes `payload` into a checksummed `BSR1` frame using `codec`.
+pub fn encode_frame(payload: [u8], codec: StorageCodec) -> Vec<u8> fails { CodecError } {
+    if payload.len() > MAX_FRAME_UNCOMPRESSED {
+        fail CodecError.PayloadTooLarge
+    }
+    let digest = std.crypto.sha256(payload)
+    let compressed: Vec<u8> = match codec {
+        .None => {
+            let v: Vec<u8> = []
+            let i: u64 = 0
+            while i < payload.len() {
+                v.push(payload[i])
+                i += 1
+            }
+            v
+        }
+        .Zstd => std.compress.zstd.compress(payload)
+        .Gzip => std.compress.gzip.compress(payload)
+    }
+    let out: Vec<u8> = []
+    // Magic "BSR1"
+    out.push(0x42)
+    out.push(0x53)
+    out.push(0x52)
+    out.push(0x31)
+    out.push(BSR_FORMAT_VERSION)
+    out.push(codec_to_id(codec))
+    push_u16_le(mut out, 0)
+    push_u32_le(mut out, payload.len().to_u32())
+    push_u32_le(mut out, compressed.len().to_u32())
+    let h: u64 = 0
+    while h < 8 {
+        out.push(digest[h])
+        h += 1
+    }
+    let i: u64 = 0
+    while i < compressed.len() {
+        out.push(compressed[i])
+        i += 1
+    }
+    out
+}
+
+priv fn slice_copy(bs: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        out.push(bs[start + i])
+        i += 1
+    }
+    out
+}
+
+priv fn decompress_payload(comp: [u8], codec: StorageCodec, max_out: u64) -> Result<Vec<u8>, CodecError> {
+    match codec {
+        .None => {
+            if comp.len() > max_out {
+                return .Err(.PayloadTooLarge)
+            }
+            .Ok(slice_copy(comp, 0, comp.len()))
+        }
+        .Zstd => {
+            try {
+                .Ok(std.compress.zstd.decompress(comp, max_out)?)
+            } catch {
+                _ => .Err(.DecompressFailed)
+            }
+        }
+        .Gzip => {
+            try {
+                .Ok(std.compress.gzip.decompress(comp, max_out)?)
+            } catch {
+                _ => .Err(.DecompressFailed)
+            }
+        }
+    }
+}
+
+/// Decodes a sequence of `BSR1` frames, stopping cleanly at any truncated tail or corrupt frame.
+pub fn decode_frames(bytes: [u8], max_frame_out: u64 = MAX_FRAME_UNCOMPRESSED) -> DecodeStreamResult {
+    let cap_out = if max_frame_out > MAX_FRAME_UNCOMPRESSED { MAX_FRAME_UNCOMPRESSED } else { max_frame_out }
+    let frames: Vec<Vec<u8>> = []
+    let total = bytes.len()
+    let off: u64 = 0
+    let truncated_tail_bytes: u64 = 0
+    let corrupt_frames: u64 = 0
+
+    while off < total {
+        if total - off < BSR_HEADER_LEN {
+            truncated_tail_bytes = total - off
+            break
+        }
+        // Check magic "BSR1"
+        if bytes[off] != 0x42 || bytes[off + 1] != 0x53 || bytes[off + 2] != 0x52 || bytes[off + 3] != 0x31 {
+            corrupt_frames += 1
+            break
+        }
+        let ver = bytes[off + 4]
+        if ver != BSR_FORMAT_VERSION {
+            corrupt_frames += 1
+            break
+        }
+        let codec = match id_to_codec(bytes[off + 5]) {
+            .Some(c) => c
+            .None => {
+                corrupt_frames += 1
+                break
+            }
+        }
+        let uncomp_len = read_u32_le(bytes, off + 8).to_u64()
+        let comp_len = read_u32_le(bytes, off + 12).to_u64()
+        if uncomp_len > cap_out {
+            corrupt_frames += 1
+            break
+        }
+        let payload_start = off + BSR_HEADER_LEN
+        if comp_len > total - payload_start {
+            // Crash-truncated tail frame: keep all previously validated frames
+            truncated_tail_bytes = total - off
+            break
+        }
+
+        let comp_buf = slice_copy(bytes, payload_start, comp_len)
+        let decomp = match decompress_payload(comp_buf.view_of(), codec, cap_out) {
+            .Ok(d) => d
+            .Err(_) => {
+                corrupt_frames += 1
+                break
+            }
+        }
+        if decomp.len() != uncomp_len {
+            corrupt_frames += 1
+            break
+        }
+        let digest = std.crypto.sha256(decomp.view_of())
+        let checksum_ok = true
+        let h: u64 = 0
+        while h < 8 {
+            if digest[h] != bytes[off + 16 + h] {
+                checksum_ok = false
+                break
+            }
+            h += 1
+        }
+        if !checksum_ok {
+            corrupt_frames += 1
+            break
+        }
+        frames.push(move decomp)
+        off = payload_start + comp_len
+    }
+
+    DecodeStreamResult {
+        frames: move frames
+        truncated_tail_bytes: truncated_tail_bytes
+        corrupt_frames: corrupt_frames
+    }
+}

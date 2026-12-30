@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blood-browser-guard"
+version = "0.1.0"
+description = "Blood Browser, safe and cached by default. Blocks file://, SSRF and secret leaks, caches repeat pages, and kills 30-second settle hangs."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+blood-browser-guard = "blood_browser_guard.cli:main"
+blood-guard = "blood_browser_guard.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["blood_browser_guard*"]

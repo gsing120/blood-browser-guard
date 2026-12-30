@@ -1,0 +1,168 @@
+/// Pure deterministic rage-click and dead-click detector (`caps: []`).
+namespace blood_replay_core
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub struct FrustrationConfig {
+    pub rage_min_clicks: u32 = 3
+    pub rage_window_ms: u64 = 1000
+    pub rage_radius_px: i32 = 40
+    pub dead_wait_ms: u64 = 1000
+    pub dead_scroll_px: i32 = 10
+}
+
+pub fn default_frustration_config() -> FrustrationConfig {
+    FrustrationConfig {}
+}
+
+priv fn abs_i32(v: i32) -> i64 {
+    let x = v.to_i64()
+    if x < 0 { 0 - x } else { x }
+}
+
+priv fn clicks_near(a: ReplayEvent, b: ReplayEvent, radius_px: i32) -> bool {
+    if a.target_id != 0 && a.target_id == b.target_id {
+        return true
+    }
+    let dx = a.x.to_i64() - b.x.to_i64()
+    let dy = a.y.to_i64() - b.y.to_i64()
+    let r = radius_px.to_i64()
+    (dx * dx + dy * dy) <= (r * r)
+}
+
+/// Detects rage clicks (burst-deduplicated) and dead clicks over an ordered session event stream.
+pub fn detect_frustration(
+    events: [ReplayEvent],
+    cfg: FrustrationConfig = FrustrationConfig {},
+    session_id: str = "",
+    url_path: str = "",
+) -> Vec<FrustrationEvent> {
+    let out: Vec<FrustrationEvent> = []
+    let click_indices: Vec<u64> = []
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].k == "click" {
+            click_indices.push(i)
+        }
+        i += 1
+    }
+
+    // 1. Rage clicks: >= rage_min_clicks within rage_window_ms & rage_radius_px (or same target_id),
+    // deduplicating overlapping clicks in the same burst.
+    let ci: u64 = 0
+    let num_clicks = click_indices.len()
+    while ci < num_clicks {
+        let first_idx = click_indices[ci]
+        let anchor = events[first_idx]
+        let cluster_count: u32 = 1
+        let last_in_cluster = ci
+        let cj = ci + 1
+        while cj < num_clicks {
+            let cand = events[click_indices[cj]]
+            if cand.t < anchor.t {
+                cj += 1
+                continue
+            }
+            // Allow burst to chain as long as each click is within rage_window_ms of the anchor
+            // or within rage_window_ms of the previous burst click for continuous rapid clicking.
+            let prev_t = events[click_indices[last_in_cluster]].t
+            if cand.t - prev_t > cfg.rage_window_ms {
+                break
+            }
+            if clicks_near(anchor, cand, cfg.rage_radius_px) && (cand.t - anchor.t <= cfg.rage_window_ms * 2) {
+                cluster_count += 1
+                last_in_cluster = cj
+            }
+            cj += 1
+        }
+        if cluster_count >= cfg.rage_min_clicks {
+            let last_ev = events[click_indices[last_in_cluster]]
+            let span = if last_ev.t >= anchor.t { last_ev.t - anchor.t } else { 0 }
+            out.push(FrustrationEvent {
+                kind: .RageClick
+                ts_ms: anchor.t
+                x: anchor.x
+                y: anchor.y
+                nx: anchor.nx
+                ny: anchor.ny
+                target_id: anchor.target_id
+                selector: anchor.selector.clone()
+                click_count: cluster_count
+                wait_ms: span
+                session_id: session_id.clone()
+                url_path: url_path.clone()
+            })
+            ci = last_in_cluster + 1
+        } else {
+            ci += 1
+        }
+    }
+
+    // 2. Dead clicks: click (excluding non-interactive html/body background clicks) followed by
+    // zero mut, nav, input, or significant scroll within dead_wait_ms.
+    let last_scroll_y: i32 = 0
+    let has_scroll_baseline = false
+    let ei: u64 = 0
+    while ei < events.len() {
+        let ev = events[ei]
+        if ev.k == "scroll" {
+            last_scroll_y = ev.scroll_y
+            has_scroll_baseline = true
+            ei += 1
+            continue
+        }
+        if ev.k != "click" {
+            ei += 1
+            continue
+        }
+        let is_bg = (ev.tag == "html" || ev.tag == "body") && !ev.interactive
+        if is_bg {
+            ei += 1
+            continue
+        }
+        let had_response = false
+        let base_scroll = last_scroll_y
+        let base_has_scroll = has_scroll_baseline
+        let scan = ei + 1
+        while scan < events.len() {
+            let nxt = events[scan]
+            if nxt.t > ev.t + cfg.dead_wait_ms {
+                break
+            }
+            if nxt.k == "mut" || nxt.k == "nav" || nxt.k == "input" {
+                had_response = true
+                break
+            }
+            if nxt.k == "scroll" {
+                if !base_has_scroll {
+                    if abs_i32(nxt.scroll_y) >= cfg.dead_scroll_px.to_i64() {
+                        had_response = true
+                        break
+                    }
+                } else if abs_i32(nxt.scroll_y - base_scroll) >= cfg.dead_scroll_px.to_i64() {
+                    had_response = true
+                    break
+                }
+            }
+            scan += 1
+        }
+        if !had_response {
+            out.push(FrustrationEvent {
+                kind: .DeadClick
+                ts_ms: ev.t
+                x: ev.x
+                y: ev.y
+                nx: ev.nx
+                ny: ev.ny
+                target_id: ev.target_id
+                selector: ev.selector.clone()
+                click_count: 1
+                wait_ms: cfg.dead_wait_ms
+                session_id: session_id.clone()
+                url_path: url_path.clone()
+            })
+        }
+        ei += 1
+    }
+
+    out
+}

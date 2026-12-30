@@ -1,0 +1,240 @@
+/// Built-in dual-protocol (`2026-07-28` stateless `server/discover` + legacy `2024-11-05`/`2025-11-25`)
+/// read-only Blood MCP query server over stdio (`blood-session-replay mcp --data-dir ...`).
+///
+/// Directly eliminates Microsoft Clarity's 10 Export API requests/day limit.
+namespace blood_replay_server
+
+priv fn make_ro_tool<T: std.JsonSchema>(name: str, description: str) -> mcp.Tool fails { mcp.Error } {
+    let schema = blood_replay_core.schema_for<T>()?
+    let ann = mcp.Tool.Annotations {
+        read_only_hint: .Some(true)
+        destructive_hint: .Some(false)
+        idempotent_hint: .Some(true)
+        open_world_hint: .Some(false)
+    }
+    mcp.Tool.new(name.clone(), description.clone(), move schema).with_annotations(move ann)
+}
+
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        make_ro_tool<blood_replay_core.ListSessionsArgs>(
+            "list_sessions",
+            "List recorded synthetic sessions with optional path/project/frustration filters.",
+        )?
+        make_ro_tool<blood_replay_core.GetSessionArgs>(
+            "get_session_events",
+            "Return scrubbed session summary, frustration signals, and bounded event timeline for a session_id.",
+        )?
+        make_ro_tool<blood_replay_core.ClickHeatmapArgs>(
+            "get_click_heatmap",
+            "Return normalized click/rage/dead heatmap grid and top element hotspots for a URL path.",
+        )?
+        make_ro_tool<blood_replay_core.ScrollHeatmapArgs>(
+            "get_scroll_heatmap",
+            "Return 101-point scroll-depth reach curve and fold drop-off milestones for a URL path.",
+        )?
+        make_ro_tool<blood_replay_core.ListFrustrationArgs>(
+            "list_frustration",
+            "List detected rage-click and dead-click incidents across recorded sessions.",
+        )?
+        make_ro_tool<blood_replay_core.QueryFunnelArgs>(
+            "query_funnel",
+            "Evaluate ordered multi-step conversion and drop-off funnel across recorded sessions.",
+        )?
+        make_ro_tool<blood_replay_core.EmptyArgs>(
+            "storage_stats",
+            "Return local disk footprint, compression ratio, session/event totals, and retention policy.",
+        )?
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+priv fn dispatch_mcp_tool(store: ReplayStore, name: str, args_raw: str) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let raw = if args_raw.trim().is_empty() { "{}" } else { args_raw }
+    match name {
+        "list_sessions" => {
+            let parsed: Result<blood_replay_core.ListSessionsArgs, str> = try {
+                .Ok(std.json.decode<blood_replay_core.ListSessionsArgs>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .Err("invalid arguments for list_sessions")
+            }
+            match parsed {
+                .Err(e) => mcp.Tool.Result.error(e)
+                .Ok(a) => {
+                    let lim = match a.limit { .Some(n) => n, .None => 50 }
+                    let list = store.list_sessions(a.project, a.path, a.has_rage, a.has_dead, 0, .None, lim, 0)
+                    let cnt = list.len()
+                    mcp.Tool.Result.text(std.json.encode(SessionsListResponse { count: cnt, sessions: move list }))
+                }
+            }
+        }
+        "get_session_events" => {
+            let parsed: Result<blood_replay_core.GetSessionArgs, str> = try {
+                .Ok(std.json.decode<blood_replay_core.GetSessionArgs>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .Err("invalid arguments for get_session_events")
+            }
+            match parsed {
+                .Err(e) => mcp.Tool.Result.error(e)
+                .Ok(a) => {
+                    if !blood_replay_core.is_valid_id(a.session_id) {
+                        return mcp.Tool.Result.error("invalid session_id: must match ASCII [A-Za-z0-9_-]{4,64}")
+                    }
+                    let inc_snap = match a.include_snapshot { .Some(v) => v, .None => false }
+                    let max_ev = match a.max_events { .Some(v) => v, .None => 500 }
+                    match store.get_session_detail(a.session_id, inc_snap, max_ev) {
+                        .Some(det) => mcp.Tool.Result.text(std.json.encode(det))
+                        .None => mcp.Tool.Result.error("session not found: ${a.session_id}")
+                    }
+                }
+            }
+        }
+        "get_click_heatmap" => {
+            let parsed: Result<blood_replay_core.ClickHeatmapArgs, str> = try {
+                .Ok(std.json.decode<blood_replay_core.ClickHeatmapArgs>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .Err("invalid arguments for get_click_heatmap")
+            }
+            match parsed {
+                .Err(e) => mcp.Tool.Result.error(e)
+                .Ok(a) => {
+                    let g = match a.grid { .Some(v) => v, .None => 64 }
+                    let hm = store.click_heatmap(a.path, g)
+                    mcp.Tool.Result.text(std.json.encode(hm))
+                }
+            }
+        }
+        "get_scroll_heatmap" => {
+            let parsed: Result<blood_replay_core.ScrollHeatmapArgs, str> = try {
+                .Ok(std.json.decode<blood_replay_core.ScrollHeatmapArgs>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .Err("invalid arguments for get_scroll_heatmap")
+            }
+            match parsed {
+                .Err(e) => mcp.Tool.Result.error(e)
+                .Ok(a) => {
+                    let shm = store.scroll_heatmap(a.path)
+                    mcp.Tool.Result.text(std.json.encode(shm))
+                }
+            }
+        }
+        "list_frustration" => {
+            let parsed: Result<blood_replay_core.ListFrustrationArgs, str> = try {
+                .Ok(std.json.decode<blood_replay_core.ListFrustrationArgs>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .Err("invalid arguments for list_frustration")
+            }
+            match parsed {
+                .Err(e) => mcp.Tool.Result.error(e)
+                .Ok(a) => {
+                    let lim = match a.limit { .Some(v) => v, .None => 100 }
+                    let inc = store.list_frustration(a.path, a.kind, lim)
+                    let cnt = inc.len()
+                    mcp.Tool.Result.text(std.json.encode(FrustrationListResponse { count: cnt, incidents: move inc }))
+                }
+            }
+        }
+        "query_funnel" => {
+            let parsed: Result<blood_replay_core.QueryFunnelArgs, str> = try {
+                .Ok(std.json.decode<blood_replay_core.QueryFunnelArgs>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .Err("invalid arguments for query_funnel")
+            }
+            match parsed {
+                .Err(e) => mcp.Tool.Result.error(e)
+                .Ok(a) => {
+                    let rep = store.evaluate_funnel(a.steps.view_of())
+                    mcp.Tool.Result.text(std.json.encode(rep))
+                }
+            }
+        }
+        "storage_stats" => {
+            let parsed: Result<blood_replay_core.EmptyArgs, str> = try {
+                .Ok(std.json.decode<blood_replay_core.EmptyArgs>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .Err("invalid arguments for storage_stats")
+            }
+            match parsed {
+                .Err(e) => mcp.Tool.Result.error(e)
+                .Ok(_) => mcp.Tool.Result.text(std.json.encode(store.stats()))
+            }
+        }
+        other => mcp.Tool.Result.error("unknown tool: ${other}")
+    }
+}
+
+/// Runs the dual-protocol stdio MCP query server over `data_dir` until EOF.
+pub fn run_mcp_stdio(store_cfg: StoreConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let store_res: Result<ReplayStore, std.sys.IoError> = try {
+        .Ok(ReplayStore.open(store_cfg)?)
+    } catch {
+        err => .Err(err)
+    }
+    let store = match store_res {
+        .Ok(st) => st
+        .Err(err) => {
+            std.sys.Stdio.eprintln("blood-session-replay mcp: failed to open store: ${err}")
+            return 1
+        }
+    }
+
+    let catalog_res: Result<mcp.Catalog, mcp.Error> = try {
+        .Ok(build_mcp_catalog()?)
+    } catch {
+        err => .Err(err)
+    }
+    let catalog = match catalog_res {
+        .Ok(c) => c
+        .Err(err) => {
+            std.sys.Stdio.eprintln("blood-session-replay mcp: catalog error: ${err}")
+            return 2
+        }
+    }
+
+    let cfg = mcp.Session.Config.new("blood-session-replay", blood_replay_core.VERSION.clone())
+    let sess_res: Result<mcp.Session, mcp.Error> = try {
+        .Ok(mcp.Session.new(move cfg, move catalog)?)
+    } catch {
+        err => .Err(err)
+    }
+    let session = match sess_res {
+        .Ok(s) => s
+        .Err(err) => {
+            std.sys.Stdio.eprintln("blood-session-replay mcp: session init error: ${err}")
+            return 2
+        }
+    }
+
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let next_res: Result<Option<mcp.Event>, mcp.stdio.Error> = try {
+            .Ok(runner.next(mut session)?)
+        } catch {
+            err => .Err(err)
+        }
+        match next_res {
+            .Ok(.Some(ev)) => {
+                match ev {
+                    .CallTool { call } => {
+                        let res = dispatch_mcp_tool(store, call.name, call.arguments_raw)
+                        let _ = session.reply_tool(call.id, move res)
+                    }
+                    .Request { request } => {
+                        let _ = session.reply_error(request.id, jsonrpc.RpcError {
+                            code: -32601
+                            message: "Method not found: ${request.method}"
+                        })
+                    }
+                    _ => ()
+                }
+            }
+            .Ok(.None) => break
+            .Err(err) => {
+                std.sys.Stdio.eprintln("blood-session-replay mcp: transport error: ${err}")
+                return 1
+            }
+        }
+    }
+    let _ = try { runner.flush(mut session)? } catch { mcp.stdio.Error { .. } => false }
+    0
+}

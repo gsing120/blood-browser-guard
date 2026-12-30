@@ -1,0 +1,227 @@
+/// CLI entrypoint for `blood-session-replay` — single-binary HTTP ingestion,
+/// append-only compressed storage, replay/heatmap dashboard, and dual-protocol Blood MCP server.
+namespace blood_replay_server
+
+priv fn write_stdout(msg: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(msg)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("stdout write error: ${err}")
+            false
+        }
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let msg = """
+blood-session-replay ${blood_replay_core.VERSION} — Free session replay and heatmaps you own.
+
+Usage:
+  blood-session-replay serve [OPTIONS]   Run local HTTP ingestion, storage & replay UI server
+  blood-session-replay mcp [OPTIONS]     Run dual-protocol Blood MCP query server over stdio
+  blood-session-replay --self-check      Validate core defaults, privacy, codecs & MCP catalog
+  blood-session-replay --version         Print version and exit 0
+  blood-session-replay --help, -h        Show this help message
+
+Serve options:
+  --host <addr>            Bind IPv4 address (default: 127.0.0.1)
+  --port <u16>             Listen port (default: 8089)
+  --data-dir <dir>         Local append-only session store directory (default: ./data)
+  --assets-dir <dir>       Static web assets directory (default: ./web)
+  --codec <zstd|gzip|none> BSR1 storage compression codec (default: zstd)
+  --max-body-bytes <u64>   Max POST /v1/ingest body bytes (default: 4194304)
+  --retention-days <u64>   Retention policy in days; 0 = forever (default: 0)
+  --cors-origin <origin>   Optional Access-Control-Allow-Origin header
+
+MCP options:
+  --data-dir <dir>         Local session store directory to query read-only (default: ./data)
+  --codec <zstd|gzip|none> Codec metadata label (default: zstd)
+  --retention-days <u64>   Retention metadata label (default: 0 = forever)
+"""
+    let _ = write_stdout(msg)
+}
+
+priv fn run_self_check() -> u8 needs { std.sys.Stdio } {
+    let ok_mask = blood_replay_core.default_mask_mode() == .Balanced
+    let ok_consent = blood_replay_core.default_consent_state() == .Pending
+    let ok_ret = blood_replay_core.default_retention().retention_days == 0
+    if !ok_mask || !ok_consent || !ok_ret {
+        std.sys.Stdio.eprintln("self-check: default privacy/retention check failed")
+        return 1
+    }
+
+    let sample = std.bytes.of_str("blood-session-replay self-check synthetic frame payload")
+    let codec_ok = try {
+        let fz = blood_replay_core.encode_frame(sample.view_of(), .Zstd)?
+        let dz = blood_replay_core.decode_frames(fz.view_of())
+        let fg = blood_replay_core.encode_frame(sample.view_of(), .Gzip)?
+        let dg = blood_replay_core.decode_frames(fg.view_of())
+        dz.frames.len() == 1 && dz.frames[0] == sample && dg.frames.len() == 1 && dg.frames[0] == sample
+    } catch {
+        blood_replay_core.CodecError.PayloadTooLarge | blood_replay_core.CodecError.DecompressFailed | blood_replay_core.CodecError.ChecksumMismatch | blood_replay_core.CodecError.InvalidHeader => false
+    }
+    if !codec_ok {
+        std.sys.Stdio.eprintln("self-check: BSR1 codec check failed")
+        return 1
+    }
+
+    let mcp_ok = try {
+        let _cat = build_mcp_catalog()?
+        true
+    } catch {
+        mcp.Error { .. } => false
+    }
+    if !mcp_ok {
+        std.sys.Stdio.eprintln("self-check: MCP catalog build failed")
+        return 1
+    }
+
+    let _ = write_stdout("self-check: ok (version=${blood_replay_core.VERSION}, mask=balanced, consent=pending, retention=forever, codecs=zstd+gzip, mcp=7 tools)\n")
+    0
+}
+
+priv fn parse_u64_flag(val: str, flag_name: str) -> Result<u64, str> {
+    try {
+        .Ok(std.num.parse_u64(val.trim())?)
+    } catch {
+        std.Malformed { .. } => .Err("invalid integer for ${flag_name}: '${val}'")
+        std.Overflow { .. } => .Err("overflow integer for ${flag_name}: '${val}'")
+    }
+}
+
+priv fn run_serve_cli(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals }
+{
+    let store_cfg = StoreConfig {}
+    let http_cfg = HttpServerConfig {}
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--help" || flag == "-h" {
+            print_usage()
+            return 0
+        }
+        if i + 1 >= args.len() {
+            std.sys.Stdio.eprintln("blood-session-replay serve: missing value for '${flag}'")
+            return 2
+        }
+        let val = args[i + 1]
+        match flag {
+            "--host" => { http_cfg.host = val.clone() }
+            "--port" => {
+                match parse_u64_flag(val, "--port") {
+                    .Ok(p) => {
+                        if p == 0 || p > 65535 {
+                            std.sys.Stdio.eprintln("blood-session-replay serve: --port must be 1..65535")
+                            return 2
+                        }
+                        http_cfg.port = p.to_u16()
+                    }
+                    .Err(e) => { std.sys.Stdio.eprintln(e); return 2 }
+                }
+            }
+            "--data-dir" => { store_cfg.data_dir = val.clone() }
+            "--assets-dir" => { http_cfg.assets_dir = val.clone() }
+            "--codec" => {
+                match blood_replay_core.parse_codec(val) {
+                    .Some(c) => { store_cfg.codec = c }
+                    .None => {
+                        std.sys.Stdio.eprintln("blood-session-replay serve: --codec must be zstd|gzip|none")
+                        return 2
+                    }
+                }
+            }
+            "--max-body-bytes" => {
+                match parse_u64_flag(val, "--max-body-bytes") {
+                    .Ok(n) => { http_cfg.max_body_bytes = n }
+                    .Err(e) => { std.sys.Stdio.eprintln(e); return 2 }
+                }
+            }
+            "--retention-days" => {
+                match parse_u64_flag(val, "--retention-days") {
+                    .Ok(n) => { store_cfg.retention_days = n }
+                    .Err(e) => { std.sys.Stdio.eprintln(e); return 2 }
+                }
+            }
+            "--cors-origin" => { http_cfg.cors_origin = val.clone() }
+            other => {
+                std.sys.Stdio.eprintln("blood-session-replay serve: unknown option '${other}'")
+                return 2
+            }
+        }
+        i += 2
+    }
+
+    run_http_server(store_cfg, http_cfg)
+}
+
+priv fn run_mcp_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let store_cfg = StoreConfig {}
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--help" || flag == "-h" {
+            print_usage()
+            return 0
+        }
+        if i + 1 >= args.len() {
+            std.sys.Stdio.eprintln("blood-session-replay mcp: missing value for '${flag}'")
+            return 2
+        }
+        let val = args[i + 1]
+        match flag {
+            "--data-dir" => { store_cfg.data_dir = val.clone() }
+            "--codec" => {
+                match blood_replay_core.parse_codec(val) {
+                    .Some(c) => { store_cfg.codec = c }
+                    .None => {
+                        std.sys.Stdio.eprintln("blood-session-replay mcp: --codec must be zstd|gzip|none")
+                        return 2
+                    }
+                }
+            }
+            "--retention-days" => {
+                match parse_u64_flag(val, "--retention-days") {
+                    .Ok(n) => { store_cfg.retention_days = n }
+                    .Err(e) => { std.sys.Stdio.eprintln(e); return 2 }
+                }
+            }
+            other => {
+                std.sys.Stdio.eprintln("blood-session-replay mcp: unknown option '${other}'")
+                return 2
+            }
+        }
+        i += 2
+    }
+    run_mcp_stdio(store_cfg)
+}
+
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals }
+{
+    let args = std.os.args()
+    if args.is_empty() {
+        print_usage()
+        return 0
+    }
+    match args[0] {
+        "--help" | "-h" => {
+            print_usage()
+            0
+        }
+        "--version" => {
+            let _ = write_stdout("blood-session-replay ${blood_replay_core.VERSION}\n")
+            0
+        }
+        "--self-check" => run_self_check()
+        "serve" => run_serve_cli(args)
+        "mcp" => run_mcp_cli(args)
+        other => {
+            std.sys.Stdio.eprintln("blood-session-replay: unknown command '${other}' (see --help)")
+            2
+        }
+    }
+}

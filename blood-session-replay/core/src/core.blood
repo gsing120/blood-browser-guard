@@ -1,0 +1,153 @@
+/// Core protocol enums, privacy defaults, and shared descriptors for `blood_replay_core`
+/// (`caps: []`, pure).
+namespace blood_replay_core
+
+pub const VERSION: str = "0.1.0"
+pub const PROTOCOL_VERSION: u32 = 1
+
+/// Client/server masking mode. Defaults to `Balanced` with mandatory input masking.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub enum MaskMode {
+    Strict
+    Balanced
+    Relaxed
+}
+
+/// Consent state for GDPR/EEA opt-in gating. Defaults to `Pending` (zero capture/upload).
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub enum ConsentState {
+    Pending
+    Granted
+    Denied
+}
+
+/// Compression codec for append-only session segment frames (`BSR1`).
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub enum StorageCodec {
+    Zstd
+    Gzip
+    None
+}
+
+/// Frustration signal classification computed deterministically over session events.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub enum FrustrationKind {
+    RageClick
+    DeadClick
+}
+
+/// Retention policy for the local disk store. `0` means keep forever (default wedge vs Clarity 30d).
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub struct RetentionPolicy {
+    pub retention_days: u64 = 0
+}
+
+pub fn default_mask_mode() -> MaskMode {
+    .Balanced
+}
+
+pub fn default_consent_state() -> ConsentState {
+    .Pending
+}
+
+pub fn default_codec() -> StorageCodec {
+    .Zstd
+}
+
+pub fn default_retention() -> RetentionPolicy {
+    RetentionPolicy { retention_days: 0 }
+}
+
+pub fn parse_mask_mode(s: str) -> Option<MaskMode> {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "strict" => .Some(.Strict)
+        "balanced" => .Some(.Balanced)
+        "relaxed" => .Some(.Relaxed)
+        _ => .None
+    }
+}
+
+pub fn mask_mode_name(m: MaskMode) -> str {
+    match m {
+        .Strict => "strict"
+        .Balanced => "balanced"
+        .Relaxed => "relaxed"
+    }
+}
+
+pub fn parse_consent(s: str) -> Option<ConsentState> {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "pending" => .Some(.Pending)
+        "granted" => .Some(.Granted)
+        "denied" => .Some(.Denied)
+        _ => .None
+    }
+}
+
+pub fn parse_codec(s: str) -> Option<StorageCodec> {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "zstd" => .Some(.Zstd)
+        "gzip" => .Some(.Gzip)
+        "none" | "raw" => .Some(.None)
+        _ => .None
+    }
+}
+
+pub fn codec_name(c: StorageCodec) -> str {
+    match c {
+        .Zstd => "zstd"
+        .Gzip => "gzip"
+        .None => "none"
+    }
+}
+
+/// Derives a validated `mcp.Schema` directly from a Blood struct's compile-time `std.JsonSchema`.
+pub fn schema_for<T: std.JsonSchema>() -> mcp.Schema fails { mcp.Error } {
+    mcp.Schema.from_value(T.json_schema())?
+}
+
+/// Converts a byte vector to a valid UTF-8 `str`, replacing any invalid sequences safely.
+pub fn bytes_to_str_lossy(bs: [u8]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(bs.len())
+    buf.push_bytes(bs)
+    let res: Option<str> = try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
+    if res is .Some(s) {
+        return s
+    }
+    let safe = std.bytes.Bytes.with_capacity(bs.len())
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 128 {
+            let one: [u8; 1] = [b]
+            safe.push_bytes(one)
+        } else {
+            let q: [u8; 1] = [63]
+            safe.push_bytes(q)
+        }
+        i += 1
+    }
+    try { safe.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+/// Splits `s` on a single ASCII separator byte `sep`.
+pub fn split_byte(s: str, sep: u8) -> Vec<str> {
+    let bs: [u8] = s
+    let parts: Vec<str> = []
+    let cur: Vec<u8> = []
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == sep {
+            parts.push(bytes_to_str_lossy(cur.view_of()))
+            cur = []
+        } else {
+            cur.push(bs[i])
+        }
+        i += 1
+    }
+    parts.push(bytes_to_str_lossy(cur.view_of()))
+    parts
+}

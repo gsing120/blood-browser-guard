@@ -1,0 +1,22 @@
+/// Batch/pipelined tool runner with canonical deduplication and `notifications/progress` streaming.
+namespace blood_mcp_guard
+
+@derive(Eq, Show, std.Json)
+pub struct BatchItemResult {
+    pub index: u64
+    pub tool: str
+    pub ok: bool
+    pub deduped: bool
+    pub cached: bool
+    pub guard_score: u64
+    pub output: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BatchSummary {
+    pub total: u64
+    pub executed: u64
+    pub deduped: u64
+    pub failed: u64
+    pub results: Vec<BatchItemResult>
+}

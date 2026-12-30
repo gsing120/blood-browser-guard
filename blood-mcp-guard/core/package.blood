@@ -1,0 +1,13 @@
+/// Pure, zero-capability core of `blood-mcp-guard`.
+///
+/// `caps: []` is enforced by the Blood compiler: nothing in this package may provide
+/// or hold host filesystem, network, process, environment, or clock authority.
+Package {
+    name: "blood_mcp_core"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+    ]
+}

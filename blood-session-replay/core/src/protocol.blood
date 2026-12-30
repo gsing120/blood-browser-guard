@@ -1,0 +1,322 @@
+/// Wire, storage, analytics, and MCP schema types for `blood_replay_core` (`caps: []`).
+namespace blood_replay_core
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct Viewport {
+    pub w: u32 = 1280
+    pub h: u32 = 720
+    pub dpr: f64 = 1.0
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct DocSize {
+    pub w: u32 = 1280
+    pub h: u32 = 720
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct AttrPair {
+    pub k: str
+    pub v: str
+}
+
+/// Virtual DOM snapshot node with monotonic integer IDs (zero DOM attribute pollution).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct VNode {
+    pub id: u32
+    pub tag: str
+    @std.Json(omit_empty: true)
+    pub a: Vec<AttrPair> = []
+    @std.Json(omit_empty: true)
+    pub x: str = ""
+    @std.Json(omit_empty: true)
+    pub c: Vec<VNode> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct MutAdd {
+    pub p: u32
+    pub prev: u32 = 0
+    pub node: VNode
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct MutAttr {
+    pub id: u32
+    pub k: str
+    pub v: str
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct MutText {
+    pub id: u32
+    pub v: str
+}
+
+/// Clean-room replay event (`bsr/v1`). Unknown fields are rejected by `@std.Json(deny_unknown_fields: true)`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ReplayEvent {
+    pub t: u64 = 0
+    pub k: str
+    @std.Json(omit_empty: true)
+    pub root: Option<VNode> = .None
+    @std.Json(omit_empty: true)
+    pub add: Vec<MutAdd> = []
+    @std.Json(omit_empty: true)
+    pub rem: Vec<u32> = []
+    @std.Json(omit_empty: true)
+    pub attr: Vec<MutAttr> = []
+    @std.Json(omit_empty: true)
+    pub txt: Vec<MutText> = []
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub nx: u32 = 0
+    pub ny: u32 = 0
+    pub page_y: i32 = 0
+    pub doc_h: u32 = 0
+    pub vp_h: u32 = 0
+    pub scroll_y: i32 = 0
+    pub depth_pct: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub target_id: u32 = 0
+    @std.Json(omit_empty: true)
+    pub tag: str = ""
+    @std.Json(omit_empty: true)
+    pub selector: str = ""
+    pub interactive: bool = false
+    @std.Json(omit_empty: true)
+    pub input_type: str = ""
+    @std.Json(omit_empty: true)
+    pub len_bucket: str = ""
+    pub masked: bool = true
+    @std.Json(omit_empty: true)
+    pub path: str = ""
+    @std.Json(omit_empty: true)
+    pub title: str = ""
+    @std.Json(omit_empty: true)
+    pub name: str = ""
+}
+
+/// Top-level batch payload uploaded to `POST /v1/ingest`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct BatchEnvelope {
+    pub v: u32 = 1
+    pub project: str
+    pub session_id: str
+    pub page_id: str = "p_0"
+    pub seq: u32 = 1
+    pub sent_at_ms: u64 = 0
+    pub url_path: str = "/"
+    pub viewport: Viewport = Viewport {}
+    pub doc: DocSize = DocSize {}
+    pub consent: str = "pending"
+    pub mask_mode: str = "balanced"
+    pub synthetic: bool = true
+    pub events: Vec<ReplayEvent> = []
+}
+
+/// Deterministic frustration signal detected over ordered session events.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct FrustrationEvent {
+    pub kind: FrustrationKind
+    pub ts_ms: u64
+    pub x: i32
+    pub y: i32
+    pub nx: u32
+    pub ny: u32
+    pub target_id: u32
+    pub selector: str
+    pub click_count: u32
+    pub wait_ms: u64
+    pub session_id: str = ""
+    pub url_path: str = ""
+}
+
+/// Metadata summary for one recorded session.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct SessionSummary {
+    pub session_id: str
+    pub project: str
+    pub url_path: str
+    pub started_at_ms: u64
+    pub updated_at_ms: u64
+    pub duration_ms: u64
+    pub event_count: u64
+    pub batch_count: u64
+    pub click_count: u64
+    pub rage_clicks: u64
+    pub dead_clicks: u64
+    pub max_scroll_depth_pct: u32
+    pub raw_bytes: u64
+    pub stored_bytes: u64
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub doc_w: u32
+    pub doc_h: u32
+    pub mask_mode: str
+    pub synthetic: bool
+}
+
+/// Sparse cell in a normalized click heatmap grid.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub struct ClickCell {
+    pub gx: u32
+    pub gy: u32
+    pub count: u64
+    pub rage_count: u64
+    pub dead_count: u64
+}
+
+/// Ranked element hotspot in a click heatmap or frustration summary.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct SelectorHotspot {
+    pub selector: str
+    pub clicks: u64
+    pub rage_clicks: u64
+    pub dead_clicks: u64
+}
+
+/// Click heatmap response payload.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct ClickHeatmap {
+    pub path: str
+    pub grid: u32
+    pub total_clicks: u64
+    pub total_rage: u64
+    pub total_dead: u64
+    pub max_count: u64
+    pub sessions_counted: u64
+    pub ref_doc_w: u32
+    pub ref_doc_h: u32
+    pub cells: Vec<ClickCell>
+    pub hotspots: Vec<SelectorHotspot>
+}
+
+/// Scroll-depth reach heatmap response payload (101 buckets: 0..=100%).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct ScrollHeatmap {
+    pub path: str
+    pub sessions_counted: u64
+    pub median_depth_pct: u32
+    pub p25_reach_pct: f64
+    pub p50_reach_pct: f64
+    pub p75_reach_pct: f64
+    pub p90_reach_pct: f64
+    pub p100_reach_pct: f64
+    pub reach_pct: Vec<f64>
+}
+
+/// Funnel evaluation request.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct FunnelRequest {
+    pub steps: Vec<str>
+}
+
+/// Per-step funnel metrics.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct FunnelStepResult {
+    pub step: str
+    pub sessions: u64
+    pub conversion_from_prev_pct: f64
+    pub conversion_from_start_pct: f64
+    pub drop_off_count: u64
+}
+
+/// Funnel evaluation report.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct FunnelReport {
+    pub total_sessions_scanned: u64
+    pub steps: Vec<FunnelStepResult>
+}
+
+/// Local storage footprint and retention summary.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct StoreStats {
+    pub sessions: u64
+    pub events: u64
+    pub total_clicks: u64
+    pub total_rage_clicks: u64
+    pub total_dead_clicks: u64
+    pub raw_bytes: u64
+    pub stored_bytes: u64
+    pub compression_ratio: f64
+    pub avg_raw_bytes_per_session: u64
+    pub avg_stored_bytes_per_session: u64
+    pub codec: str
+    pub retention: str
+    pub retention_days: u64
+    pub synthetic_only: bool
+}
+
+// --- MCP tool argument schemas (compile-time std.JsonSchema) ---
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct ListSessionsArgs {
+    @std.Json(omit_empty: true)
+    pub path: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub project: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub has_rage: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub has_dead: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub limit: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct GetSessionArgs {
+    pub session_id: str
+    @std.Json(omit_empty: true)
+    pub include_snapshot: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub max_events: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct ClickHeatmapArgs {
+    pub path: str
+    @std.Json(omit_empty: true)
+    pub grid: Option<u32> = .None
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct ScrollHeatmapArgs {
+    pub path: str
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct ListFrustrationArgs {
+    @std.Json(omit_empty: true)
+    pub path: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub limit: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct QueryFunnelArgs {
+    pub steps: Vec<str>
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct EmptyArgs {}

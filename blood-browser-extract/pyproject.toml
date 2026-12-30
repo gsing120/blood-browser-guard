@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blood-browser-extract"
+version = "0.1.0"
+description = "Preset and schema-validated extraction over single-render blood-browser-guard cached HTML, with local zero-network --spec pass-through."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+blood-browser-extract = "blood_browser_extract.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["blood_browser_extract*"]

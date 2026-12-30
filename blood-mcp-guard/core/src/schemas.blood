@@ -1,0 +1,118 @@
+/// Compile-time typed input schemas for all generic and Blood Browser Guard MCP tools.
+/// Every struct derives both `std.Json` and `std.JsonSchema` with `deny_unknown_fields: true`.
+namespace blood_mcp_core
+
+/// Input for `noop` (pure protocol floor benchmark tool).
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct NoopArgs {}
+
+/// Input for `echo` (small payload benchmark tool).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct EchoArgs {
+    pub text: str
+}
+
+/// Input for `echo_large` (1 MiB payload zero-copy/buffer benchmark tool).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct EchoLargeArgs {
+    pub payload: str
+}
+
+/// Input for `hash_sha256` (1 MiB compute + zero-copy scan benchmark tool).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct HashSha256Args {
+    pub payload: str
+}
+
+/// Input for `guard_check` (default-deny URL/SSRF/secret/JS/header/flag gate).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct GuardCheckArgs {
+    @std.Json(omit_empty: true)
+    pub url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub script: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub headers: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub flags: Option<Vec<str>> = .None
+    pub allow_private: bool = false
+    pub allow_unsafe: bool = false
+}
+
+/// Input for `receipt_verify` (offline hash-chain + optional HMAC verifier).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct ReceiptVerifyArgs {
+    pub receipts: Vec<ProvenanceReceipt>
+    @std.Json(omit_empty: true)
+    pub signing_key: Option<str> = .None
+}
+
+/// Single item inside a `batch_call` or `blood/batch` request.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct BatchItem {
+    pub tool: str
+    pub arguments: std.json.Value
+}
+
+/// Input for `batch_call` (pipelined + deduplicated batch tool execution).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct BatchCallArgs {
+    pub calls: Vec<BatchItem>
+    pub dedupe: bool = true
+}
+
+/// Input for `browser_fetch` (first example workload: proxy-safe guarded `blood-browser render`).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct BrowserFetchArgs {
+    pub url: str
+    @std.Json(omit_empty: true)
+    pub profile: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub outputs: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub wait_until: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub settle_ms: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub timeout_ms: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub selector: Option<str> = .None
+    pub allow_private: bool = false
+    pub allow_unsafe: bool = false
+    pub no_cache: bool = false
+    pub refresh: bool = false
+}
+
+/// Input for `browser_batch` (guarded, deduplicated multi-URL fetch).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct BrowserBatchArgs {
+    pub urls: Vec<str>
+    @std.Json(omit_empty: true)
+    pub profile: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub outputs: Option<Vec<str>> = .None
+    pub allow_private: bool = false
+    pub allow_unsafe: bool = false
+    pub no_cache: bool = false
+}
+
+/// Input for `browser_mcp_call` (serialized, guarded proxy to upstream `blood-browser mcp`).
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct BrowserMcpCallArgs {
+    pub tool: str
+    @std.Json(omit_empty: true)
+    pub arguments: Option<std.json.Value> = .None
+    pub allow_private: bool = false
+    pub allow_unsafe: bool = false
+}
